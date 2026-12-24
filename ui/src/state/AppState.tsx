@@ -27,6 +27,31 @@ function withQuota(status: DoorStatus, quota: Record<string, string>): DoorStatu
 }
 
 const POLL_MS = 15_000;
+const MODEL_SELECTIONS_KEY = 'nexus.model-selections';
+
+function readModelSelections(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(MODEL_SELECTIONS_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return Object.fromEntries(
+      Object.entries(parsed).filter(
+        ([backend, model]) => typeof backend === 'string' && backend && typeof model === 'string' && model,
+      ),
+    );
+  } catch {
+    return {};
+  }
+}
+
+function writeModelSelections(selections: Record<string, string>): void {
+  try {
+    window.localStorage.setItem(MODEL_SELECTIONS_KEY, JSON.stringify(selections));
+  } catch {
+    // Storage can be disabled (for example in a private browsing context).
+  }
+}
 
 export function AppProvider({ api, children }: { api: NexusApi; children: ReactNode }) {
   const [page, setPage] = useState<PageId>('status');
@@ -36,6 +61,7 @@ export function AppProvider({ api, children }: { api: NexusApi; children: ReactN
   const [modelsBy, setModelsBy] = useState<Record<string, RunnableModel[]>>({});
   const asked = useRef(new Set<string>());
   const [selected, setSelected] = useState<Selection | null>(null);
+  const [modelSelections, setModelSelections] = useState<Record<string, string>>(readModelSelections);
   const [thread, setThread] = useState<ThreadItem[]>([]);
   const [waitingSince, setWaitingSince] = useState<number | null>(null);
   const [quota, setQuota] = useState<Record<string, string>>({});
@@ -92,9 +118,19 @@ export function AppProvider({ api, children }: { api: NexusApi; children: ReactN
   useEffect(() => {
     const still = selected && models.some((m) => m.id === selected.model && m.backend === selected.backend);
     if (still) return;
-    const first = models[0];
+    const remembered = models.find((m) => modelSelections[m.backend] === m.id);
+    const first = remembered ?? models[0];
     setSelected(first ? { backend: first.backend, model: first.id } : null);
-  }, [models, selected]);
+  }, [models, modelSelections, selected]);
+
+  const select = useCallback((selection: Selection) => {
+    setSelected(selection);
+    setModelSelections((previous) => {
+      const next = { ...previous, [selection.backend]: selection.model };
+      writeModelSelections(next);
+      return next;
+    });
+  }, []);
 
   const status = useMemo(() => (rawStatus ? withQuota(rawStatus, quota) : null), [rawStatus, quota]);
 
@@ -183,14 +219,14 @@ export function AppProvider({ api, children }: { api: NexusApi; children: ReactN
       loadModels,
       models,
       selected,
-      select: setSelected,
+      select,
       thread,
       waitingSince,
       send,
       stop,
       clear,
     }),
-    [api, page, status, statusError, loading, refresh, loadModels, models, selected, thread, waitingSince, send, stop, clear],
+    [api, page, status, statusError, loading, refresh, loadModels, models, selected, select, thread, waitingSince, send, stop, clear],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

@@ -6,7 +6,7 @@ import asyncio
 import time
 from typing import Any
 
-from nexus import __version__
+from nexus import __version__, readiness_evidence
 from nexus.auth import read_bridge_key
 from nexus.backend_state import annotate_catalog
 from nexus.backends.registry import (
@@ -47,7 +47,8 @@ ENDPOINTS = [
 ]
 
 
-_MODEL_TTL = 10.0
+# A 10s cache misses the once-a-minute menu-bar poll and repeats the probe.
+_MODEL_TTL = 180.0
 _model_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
@@ -76,7 +77,37 @@ def _finish(
 ) -> dict[str, Any]:
     out.update({"hint": unconfirmed, **verdict})
     _model_cache[cache_key] = (time.monotonic(), out)
+    _note_evidence(out)
     return out
+
+
+def _note_evidence(out: dict[str, Any]) -> None:
+    """Record what this check proved, so /health can report it without asking again.
+
+    Only a definite answer is evidence. ``ready: None`` means the check could not
+    be completed, which is not a verdict on the backend and must not overwrite one.
+    """
+    name = out.get("backend")
+    ready = out.get("ready")
+    if not isinstance(name, str) or not name:
+        return
+    if ready is True:
+        readiness_evidence.record(name, ok=True, reason=readiness_evidence.OK)
+    elif ready is False:
+        if out.get("upstream_status") in {401, 403}:
+            readiness_evidence.record(
+                name,
+                ok=False,
+                reason=readiness_evidence.CREDENTIAL_REJECTED,
+                detail=str(out.get("hint") or "") or "the provider refused its credential",
+            )
+        else:
+            readiness_evidence.record(
+                name,
+                ok=False,
+                reason=readiness_evidence.MODEL_UNAVAILABLE,
+                detail=str(out.get("hint") or "") or "its model is not available to this account",
+            )
 
 
 async def model_readiness(
@@ -133,6 +164,7 @@ async def model_readiness(
             "(GET /v1/models) and re-check with ./doctor.sh"
         )
     _model_cache[cache_key] = (time.monotonic(), out)
+    _note_evidence(out)
     return out
 
 

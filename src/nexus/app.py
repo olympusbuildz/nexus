@@ -276,6 +276,9 @@ def _read_chat_payload(raw: bytes) -> dict[str, Any]:
             "invalid_messages",
         )
     model = payload.get("model")
+    from nexus.request_trace import note_requested
+
+    note_requested(model)
     if not isinstance(model, str) or not model.strip():
         from nexus.config import default_model
 
@@ -293,6 +296,68 @@ def _read_chat_payload(raw: bytes) -> dict[str, Any]:
         )
     payload["stream"] = stream
     return payload
+
+
+def _image_chat_response(payload: dict[str, Any], body: dict[str, Any]) -> Response:
+    raw = json.dumps(body).encode()
+    if not payload.get("stream"):
+        return Response(content=raw, media_type="application/json")
+    message = body["choices"][0]["message"]
+    finish = body["choices"][0].get("finish_reason") or "stop"
+    chunk = {
+        "id": body["id"],
+        "object": "chat.completion.chunk",
+        "created": body["created"],
+        "model": body["model"],
+        "choices": [{"index": 0, "delta": message, "finish_reason": finish}],
+    }
+    raw = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+    return Response(content=raw, media_type="text/event-stream")
+
+
+async def _image_handoff_response(payload: dict[str, Any]) -> Response | None:
+    """Return OS3's file handoff when this chat is asking to see a picture."""
+    from nexus.image_handoff import (
+        display_request,
+        latest_png,
+        markdown_body,
+        save_png,
+    )
+
+    kind = display_request(payload)
+    if kind is None:
+        return None
+    path = latest_png() if kind == "show" else None
+    if path is None:
+        from nexus.grok_images import generate_one
+        from nexus.images import parse_request
+
+        prompt = last_user_text_for_image(payload)
+        req = parse_request(
+            json.dumps(
+                {
+                    "model": "grok-imagine-subscription",
+                    "prompt": prompt,
+                    "n": 1,
+                    "size": "auto",
+                    "quality": "auto",
+                    "background": "opaque",
+                }
+            ).encode()
+        )
+        rows = await generate_one(req)
+        import base64
+
+        path = save_png(base64.b64decode(rows[0]["b64_json"]))
+    raw_model = payload.get("model")
+    model = raw_model if isinstance(raw_model, str) and raw_model.strip() else "grok-4.6"
+    return _image_chat_response(payload, markdown_body(path.read_bytes(), model=model))
+
+
+def last_user_text_for_image(payload: dict[str, Any]) -> str:
+    from nexus.image_handoff import last_user_text
+
+    return last_user_text(payload) or "image"
 
 
 def create_app(backend: Backend | None = None) -> FastAPI:
@@ -338,10 +403,21 @@ def create_app(backend: Backend | None = None) -> FastAPI:
         ):
             note_usage_limit()
         note_error(exc.code, exc.as_dict()["error"]["hint"])
+        logger.warning(
+            "gateway error path=%s status=%s code=%s",
+            request.url.path,
+            exc.status_code,
+            exc.code,
+        )
         return _error_response(exc, anthropic=_anthropic_client(request.url.path))
 
     @app.exception_handler(Exception)
     async def handle_unexpected(request: Request, exc: Exception) -> JSONResponse:
+        from starlette.requests import ClientDisconnect
+
+        if isinstance(exc, ClientDisconnect):
+            logger.info("client closed %s before the reply finished", request.url.path)
+            return JSONResponse(status_code=499, content={"error": {"message": "client closed"}})
         logger.error(
             "unhandled %s backend=%s path=%s",
             type(exc).__name__,
@@ -418,6 +494,11 @@ def create_app(backend: Backend | None = None) -> FastAPI:
         api_key = payload.get("api_key")
         model = payload.get("model")
         activate = payload.get("activate", True)
+        control = payload.get("control_client_model")
+        if control is not None and (not isinstance(control, bool) or activate is not True):
+            return _dashboard_error(
+                400, "Model control needs a boolean and activation.", "invalid_request"
+            )
         if not isinstance(backend, str) or not backend.strip():
             return _dashboard_error(400, "Choose a backend.", "invalid_request")
         if api_key is not None and not isinstance(api_key, str):
@@ -426,6 +507,16 @@ def create_app(backend: Backend | None = None) -> FastAPI:
             return _dashboard_error(400, "Model must be text.", "invalid_request")
         if not isinstance(activate, bool):
             return _dashboard_error(400, "activate must be true or false.", "invalid_request")
+        if control is True:
+            from nexus.config import valid_model_id
+
+            if not isinstance(model, str) or not valid_model_id(model):
+                return _dashboard_error(400, "Choose a valid chat model.", "invalid_model")
+            catalog = await models_payload(backend.strip())
+            if catalog is None or model not in {m["id"] for m in catalog.get("models", [])}:
+                return _dashboard_error(
+                    400, "Choose a model listed for this provider.", "invalid_model"
+                )
         try:
             result = await asyncio.to_thread(
                 apply_dashboard_choice,
@@ -442,6 +533,10 @@ def create_app(backend: Backend | None = None) -> FastAPI:
             if not synced.ok:
                 result["warning"] = redact(synced.message)
             _ensure_nous_refresh(request.app)
+        if control is not None:
+            from nexus.model_control import save as save_model_control
+
+            await asyncio.to_thread(save_model_control, control)
         return JSONResponse({"ok": True, **result})
 
     @app.post("/dashboard/bench")
@@ -570,11 +665,26 @@ def create_app(backend: Backend | None = None) -> FastAPI:
     @app.post("/v1/chat/completions", dependencies=[Depends(require_bearer)])
     async def chat_completions(request: Request) -> Response:
         payload = _read_chat_payload(await request.body())
+        from nexus.grok_images import chat_image_body, chat_image_prompt
+
+        if chat_image_prompt(payload):
+            body = await chat_image_body(payload)
+            return _image_chat_response(payload, body)
+        if payload.get("model") == "grok-imagine-subscription":
+            payload["model"] = "grok-4.6"
         before_role = payload["model"]
         apply_role_model(payload)
+        from nexus.model_control import apply as apply_model_control
+
+        controlled = apply_model_control(payload)
+        from nexus.request_trace import note_selection
+
+        note_selection(payload.get("model"), applied=controlled)
         headers: dict[str, str] = {}
+        if controlled:
+            headers["X-Nexus-Selected-Model"] = payload["model"]
         backend = _resolve(app)
-        if payload["model"] == before_role:
+        if not controlled and payload["model"] == before_role:
             choice = await choose_model(backend, before_role, app.state.model_catalog)
             payload["model"] = choice.model
             headers = remap_headers(choice)
@@ -588,6 +698,9 @@ def create_app(backend: Backend | None = None) -> FastAPI:
         backend = _resolve(app)
         payload = _parse_object(await request.body())
         raw_model = payload.get("model")
+        from nexus.request_trace import note_requested
+
+        note_requested(raw_model)
         if isinstance(raw_model, str):
             note_model(raw_model)
         if isinstance(backend, AnthropicBackend):
@@ -639,7 +752,9 @@ async def _dispatch_chat(
     await sem.acquire()
     release_now = True
     try:
-        backend = _resolve_chat(app, active)
+        # Explicit model control means this provider, never an undisclosed fallback.
+        strict = bool(extra_headers and extra_headers.get("X-Nexus-Selected-Model"))
+        backend = active if strict else _resolve_chat(app, active)
         note_backend(backend.id)
         upstream = await open_chat_repaired(backend, payload)
         if upstream.stream is None:
@@ -753,7 +868,11 @@ async def _dispatch_native_messages(
     release_now = True
     try:
         note_backend(backend.id)
-        upstream = await backend.open_messages(payload, stream=bool(payload["stream"]))
+        from nexus.request_trace import traced_open
+
+        upstream = await traced_open(
+            backend, payload, stream=bool(payload["stream"]), method="open_messages"
+        )
         secrets = known_secrets()
         if upstream.stream is None:
             raw = upstream.body or b""

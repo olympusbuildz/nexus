@@ -157,7 +157,7 @@ the current dashboard) read specific keys and are unaffected.
 | --- | --- | --- |
 | `name` | string | display name: `OpenRouter`, `OpenAI`, `Anthropic`, `xAI`, `Nous Portal`, `Codex`, `Claude Code`, `GitHub Copilot`, `Grok Build`, `Antigravity` (the `label` the backend already carries) |
 | `kind` | `"rest"` \| `"cli"` | `"cli"` is already present on CLI rows; REST rows gain `"rest"` |
-| `state` | enum | `ready` \| `not_configured` \| `cli_missing` \| `not_logged_in` \| `out_of_quota` |
+| `state` | enum | `ready` \| `not_configured` \| `cli_missing` \| `not_logged_in` \| `out_of_quota` \| `unverified` \| `unusable` |
 
 `hint` keeps its existing meaning; the UI shows it verbatim when `state != "ready"`.
 `ready` is never changed by the overlays below: it stays what the backend's own check said,
@@ -169,11 +169,13 @@ the overlay's fix text.
 
 | `state` | REST backend | CLI backend |
 | --- | --- | --- |
-| `ready` | `key_present: true` and, **for the active backend only**, the provider did not reject the key | `cli_present: true` and `login: "ok"` |
+| `ready` | `key_present: true`, **and** the last check or request through it succeeded. A key file alone is not enough: see `unverified` and `unusable` | `cli_present: true` and `login: "ok"` |
 | `not_configured` | `key_present: false` (no env var, no key file), **or** the active backend's key was refused (`upstream_status` 401/403 in `/health`) | n/a |
 | `cli_missing` | n/a | `cli_present: false`, or the binary was found but could not be started (`login: "unchecked"`) |
 | `not_logged_in` | n/a | `cli_present: true` and `login` is `"missing"` or `"unusable"` (the login probe said logged out, or said nothing usable) |
 | `out_of_quota` | a recent chat call through this backend hit a usage or rate limit and nothing has succeeded since | same (derived from traffic, below) |
+| `unverified` | a non-active backend with a key on file and **no evidence** either way: nothing has checked it and no request has gone through it | n/a (a CLI row carries its own cached probe) |
+| `unusable` | a key the provider refused (401/403), or a model the account cannot reach, proven by the active backend's check or by a real request through it | n/a |
 
 Existing `hint` strings per condition (use them as the fix text):
 
@@ -200,11 +202,16 @@ is in memory and clears on restart.
 
 Limits the UI should show rather than hide:
 
-- For a **non-active REST backend**, `ready`/`state: "ready"` means *a key is on file*. The
-  Nexus does not call that provider until it is the active backend. Label it "key on
-  file", not "verified".
-- A rejected key can only be detected on the active backend, and a 401/403 maps to
-  `not_configured` (there is no `key_rejected` state; branch on `hint`).
+- A non-active REST backend is `ready` only once something proved it can serve: a request
+  through it that succeeded, or a check that confirmed its credential and model. A key on
+  file with nothing proven is **`unverified`**, never `ready`.
+- Readiness is reported from **evidence already observed**, never by probing on a poll.
+  There is no provider request and no CLI launch per `/health` call. The evidence is the
+  active backend's own cached check (`model_ready`, `upstream_status`) and the outcome of
+  real traffic through a backend, kept in `src/nexus/readiness_evidence.py`. It is in memory
+  and clears on restart; the next check or request records it again.
+- A rejected key on the active backend maps to `not_configured` (branch on `hint`); the
+  same rejection on any other backend is `unusable`.
 - A client must treat an unknown `state` value as not ready.
 
 ### Cached or live
@@ -213,7 +220,8 @@ Limits the UI should show rather than hide:
 | --- | --- |
 | REST `key_present`, `key_source`, `key_mode`, `ready` | **Live** on every call. A file/env check only; no network. Key-file edits apply on the next request. An env var change needs a restart. |
 | CLI `cli_present`, `login`, `ready`, `models` | **Cached 20 s** per backend and binary (`_PROBE_TTL` in `backends/subscription.py`). A cold call runs the vendor CLI synchronously (up to 15 s per command, one command or two per backend, backends in sequence). Warm polls start no process. |
-| `model_ready`, `model_hint`, `upstream_status` (active backend) | Asks the provider, **cached 10 s** (`_MODEL_TTL`), budgeted at `NEXUS_HEALTH_TIMEOUT` (default 2 s). On timeout the answer is `model_ready: null` ("could not confirm"), never a false green. |
+| `model_ready`, `model_hint`, `upstream_status` (active backend) | Asks the provider, **cached 180 s** (`_MODEL_TTL`), budgeted at `NEXUS_HEALTH_TIMEOUT` (default 2 s). On timeout the answer is `model_ready: null` ("could not confirm"), never a false green. Two polls inside the cache window make no second request. |
+| `state` on a non-active REST row | **Cached or last-known only.** Read from the evidence above; a poll never starts a provider request or a CLI. |
 | `out_of_quota` | Computed from in-memory traffic on each request. No provider call. |
 
 ### Example

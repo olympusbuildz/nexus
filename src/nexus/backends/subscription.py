@@ -1,7 +1,8 @@
 """Subscription backends. They start the official CLIs and do not read logins.
 
 `codex` runs `codex exec`. `claude-code` runs `claude -p`. `copilot` pipes the
-transcript to `copilot -s --no-ask-user`. `grok-build` runs `grok -p`.
+transcript to `copilot -s --no-ask-user`. `grok-build` runs `grok --prompt-file`
+so large OS3 prompts are not truncated on the `grok -p` command line.
 `antigravity` runs `agy` with a stream-json prompt on stdin. `/health` and
 `/doctor` set `implemented` only after that binary has actually been started.
 `ready` is true only when that same probe reports a usable login. A model
@@ -52,7 +53,9 @@ from nexus.redact import redact
 logger = logging.getLogger("nexus")
 
 _PROBE_TIMEOUT = 15.0
-_PROBE_TTL = 20.0
+# The menu bar polls /health about once a minute. A 20s cache misses every
+# poll and starts another CLI. Login state does not change that often.
+_PROBE_TTL = 180.0
 _MODEL_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 # The two ways a CLI names the model it resolved for itself. Both are whole-line
@@ -72,6 +75,18 @@ _CLI_MODELS_MAX = 200
 _SYSTEM = (
     "Reply with the assistant message only. Do not use tools, do not edit files, "
     "and do not run commands."
+)
+_GROK_OS3_SYSTEM = (
+    "You are Cipher in Rabbit OS3. Answer the latest user message as a normal "
+    "chat reply. Do not mention omitted sections, truncated requests, tools, "
+    "files, or reading more of the prompt. Do not run commands."
+)
+_GROK_TOOL_SYSTEM = (
+    "Follow the conversation's system instructions and available client tool schemas. "
+    "Respond strictly with valid JSON matching the output schema: either return client "
+    "tool calls in tool_calls (with each arguments_json as a valid JSON object string "
+    "matching that tool's parameters schema) or return a final assistant reply in "
+    "content with tool_calls as []. Do not run shell commands or use built-in CLI tools."
 )
 _MEDIA_EXT = {
     "image/png": "png",
@@ -388,6 +403,10 @@ class CliTurn:
     stdin: str
     image_paths: tuple[str, ...]
     stream_json_input: bool
+    json_schema: str | None = None
+    # "tools" when json_schema is the client tool-call envelope, "format" when it
+    # carries the client response_format schema.
+    schema_kind: str | None = None
 
 
 def _image_mode(family: str) -> str:
@@ -395,13 +414,230 @@ def _image_mode(family: str) -> str:
         return "blocks"
     if family in {"codex", "copilot"}:
         return "files"
+    if family == "grok":
+        # grok --prompt-file reads ACP content blocks when the file is a JSON
+        # array, so inline images reach grok-4.6 as native vision input.
+        return "inline"
     return "refuse"
+
+
+def _grok_acp_blocks(parts: list[str | InlineImage]) -> list[dict[str, Any]]:
+    """Ordered ACP content blocks: text runs joined, images kept in place."""
+    blocks: list[dict[str, Any]] = []
+    run: list[str] = []
+
+    def flush() -> None:
+        if run:
+            blocks.append({"type": "text", "text": "\n\n".join(run)})
+            run.clear()
+
+    for part in parts:
+        if isinstance(part, InlineImage):
+            flush()
+            blocks.append({"type": "image", "data": part.data, "mimeType": part.media_type})
+        elif part:
+            run.append(part)
+    flush()
+    return blocks
+
+
+def _grok_tool_spec(
+    payload: dict[str, Any],
+) -> tuple[list[dict[str, Any]], str, str | None] | None:
+    """Extract OpenAI tool definitions and tool_choice for Grok Build structured output."""
+    choice = payload.get("tool_choice")
+    if choice == "none":
+        return None
+    raw_tools = payload.get("tools") or payload.get("functions")
+    if not isinstance(raw_tools, list) or not raw_tools:
+        return None
+    tools: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw_tools:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function") if item.get("type") == "function" else item
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
+            continue
+        name = fn["name"].strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        params = fn.get("parameters")
+        tools.append(
+            {
+                "name": name,
+                "description": fn.get("description")
+                if isinstance(fn.get("description"), str)
+                else "",
+                "parameters": params
+                if isinstance(params, dict)
+                else {"type": "object", "properties": {}},
+            }
+        )
+    if not tools:
+        return None
+    mode = "auto"
+    forced_name: str | None = None
+    if choice == "required":
+        mode = "required"
+    elif isinstance(choice, dict):
+        fn_obj = choice.get("function")
+        if (
+            isinstance(fn_obj, dict)
+            and isinstance(fn_obj.get("name"), str)
+            and fn_obj["name"].strip()
+        ):
+            mode = "function"
+            forced_name = fn_obj["name"].strip()
+        elif isinstance(choice.get("name"), str) and choice["name"].strip():
+            mode = "function"
+            forced_name = choice["name"].strip()
+        elif choice.get("type") == "required":
+            mode = "required"
+    return tools, mode, forced_name
+
+
+def _grok_tool_json_schema(tools: list[dict[str, Any]], mode: str, forced_name: str | None) -> str:
+    """Strict JSON Schema for Grok Build --json-schema tool-call responses."""
+    allowed = [forced_name] if (mode == "function" and forced_name) else [t["name"] for t in tools]
+    tool_calls_schema: dict[str, Any] = {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "enum": allowed},
+                "arguments_json": {"type": "string"},
+            },
+            "required": ["name", "arguments_json"],
+            "additionalProperties": False,
+        },
+    }
+    if mode in {"required", "function"}:
+        tool_calls_schema["minItems"] = 1
+    schema = {
+        "type": "object",
+        "properties": {
+            "content": {"type": ["string", "null"]},
+            "tool_calls": tool_calls_schema,
+        },
+        "required": ["content", "tool_calls"],
+        "additionalProperties": False,
+    }
+    return json.dumps(schema, separators=(",", ":"), ensure_ascii=False)
+
+
+def _format_grok_tools_block(
+    tools: list[dict[str, Any]], mode: str, forced_name: str | None
+) -> str:
+    lines = [
+        "client_tools:",
+        "You have the following client tools available. To call one or more tools, "
+        "return them in tool_calls with exact name and arguments_json as a "
+        "valid JSON object string matching that tool's parameters schema (including "
+        "required keys and exact enum values), and set content to null. "
+        "To reply directly to the user without calling a tool, set tool_calls to [] "
+        "and put your reply in content.",
+    ]
+    if mode == "required":
+        lines.append(
+            "tool_choice=required: You MUST emit at least one call in tool_calls "
+            "and set content to null."
+        )
+    elif mode == "function" and forced_name:
+        lines.append(
+            f"tool_choice=function({forced_name}): You MUST call {forced_name} in tool_calls "
+            "and set content to null."
+        )
+    else:
+        lines.append("tool_choice=auto: Call tools if needed, otherwise answer in content.")
+    for idx, tool in enumerate(tools, start=1):
+        desc = f" -- {tool['description']}" if tool["description"] else ""
+        params = json.dumps(tool["parameters"], separators=(",", ":"), ensure_ascii=False)
+        lines.append(f"{idx}. {tool['name']}{desc}")
+        lines.append(f"   parameters: {params}")
+    return "\n".join(lines)
+
+
+def _grok_response_schema(payload: dict[str, Any]) -> str | None:
+    """response_format json_object / json_schema as a grok --json-schema string."""
+    fmt = payload.get("response_format")
+    if not isinstance(fmt, dict):
+        return None
+    kind = fmt.get("type")
+    if kind == "json_object":
+        # A bare {type: object} makes grok emit {"": ""}; allow properties.
+        return json.dumps({"type": "object", "additionalProperties": True}, separators=(",", ":"))
+    if kind == "json_schema":
+        spec = fmt.get("json_schema")
+        schema = spec.get("schema") if isinstance(spec, dict) else None
+        if isinstance(schema, dict):
+            return json.dumps(schema, separators=(",", ":"), ensure_ascii=False)
+    return None
+
+
+def _grok_stop_sequences(payload: dict[str, Any]) -> tuple[str, ...]:
+    raw = payload.get("stop")
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return ()
+    return tuple(item for item in raw if isinstance(item, str) and item)
+
+
+_GROK_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
+
+
+def _grok_effort(payload: dict[str, Any]) -> str | None:
+    """reasoning_effort the Grok plan models advertise; anything else keeps the default."""
+    raw = payload.get("reasoning_effort")
+    if isinstance(raw, dict):
+        raw = raw.get("effort")
+    if isinstance(raw, str) and raw.strip().lower() in _GROK_EFFORTS:
+        return raw.strip().lower()
+    return None
+
+
+def _wants_usage(payload: dict[str, Any]) -> bool:
+    options = payload.get("stream_options")
+    return isinstance(options, dict) and options.get("include_usage") is True
+
+
+def _cut_at_stop(text: str, stops: tuple[str, ...]) -> str:
+    cut = len(text)
+    for stop in stops:
+        index = text.find(stop)
+        if index != -1:
+            cut = min(cut, index)
+    return text[:cut]
+
+
+def _usage_chunk(model: str, completion_id: str, created: int, usage: dict[str, int]) -> bytes:
+    prompt = _count(usage.get("input_tokens"))
+    completion = _count(usage.get("output_tokens"))
+    body = {
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [],
+        "usage": {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": prompt + completion,
+        },
+    }
+    return f"data: {json.dumps(body, ensure_ascii=False)}\n\n".encode()
 
 
 def build_turn(payload: dict[str, Any], *, preamble: bool, family: str, cwd: str) -> CliTurn:
     """One chat body as CLI stdin. Text-only stdin matches the plain transcript."""
-    if payload.get("tools") or payload.get("functions") or payload.get("tool_choice"):
+    client_tools = bool(
+        payload.get("tools") or payload.get("functions") or payload.get("tool_choice")
+    )
+    if client_tools and family != "grok":
         raise _unsupported_tools()
+    grok_tools = _grok_tool_spec(payload) if family == "grok" else None
     image_mode = _image_mode(family)
     messages = payload.get("messages")
     if not isinstance(messages, list) or not messages:
@@ -414,8 +650,10 @@ def build_turn(payload: dict[str, Any], *, preamble: bool, family: str, cwd: str
     text_blocks: list[str] = []
     claude_blocks: list[dict[str, Any]] = []
     images: list[InlineImage] = []
-    if preamble:
+    grok_parts: list[str | InlineImage] = []
+    if preamble and grok_tools is None:
         text_blocks.append(_SYSTEM)
+        grok_parts.append(_SYSTEM)
     for message in messages:
         if not isinstance(message, dict):
             raise GatewayError(
@@ -425,8 +663,64 @@ def build_turn(payload: dict[str, Any], *, preamble: bool, family: str, cwd: str
                 "invalid_messages",
             )
         role = message.get("role")
-        if role == "tool" or message.get("tool_calls") or message.get("function_call"):
-            raise _unsupported_tools()
+        if role in {"tool", "function"}:
+            if family != "grok":
+                raise _unsupported_tools()
+            call_id = message.get("tool_call_id")
+            tool_name = message.get("name")
+            meta = [
+                part
+                for part in (
+                    f"id={call_id}" if isinstance(call_id, str) and call_id else "",
+                    f"name={tool_name}" if isinstance(tool_name, str) and tool_name else "",
+                )
+                if part
+            ]
+            header = f"tool_result[{', '.join(meta)}]" if meta else "tool_result"
+            if family == "grok":
+                pieces = _split_content(message.get("content"), image_mode=image_mode)
+                grok_parts.append(f"{header}:")
+                shown_tool: list[str] = []
+                for piece in pieces:
+                    if isinstance(piece, InlineImage):
+                        images.append(piece)
+                        grok_parts.append(piece)
+                        shown_tool.append("[image]")
+                    else:
+                        grok_parts.append(piece)
+                        shown_tool.append(piece)
+                text_blocks.append(f"{header}:\n" + "\n".join(shown_tool))
+                continue
+            result_text = _message_text(message.get("content"))
+            text_blocks.append(f"{header}:\n{result_text}")
+            continue
+        if message.get("tool_calls") or message.get("function_call"):
+            if family != "grok":
+                raise _unsupported_tools()
+            lines: list[str] = []
+            content_text = _message_text(message.get("content"))
+            if content_text:
+                lines.append(content_text)
+            raw_calls = message.get("tool_calls")
+            if not isinstance(raw_calls, list) and isinstance(message.get("function_call"), dict):
+                raw_calls = [{"id": "", "function": message["function_call"]}]
+            if isinstance(raw_calls, list):
+                for tc in raw_calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    tc_name = fn.get("name") if isinstance(fn.get("name"), str) else ""
+                    tc_args = fn.get("arguments")
+                    if not isinstance(tc_args, str):
+                        tc_args = json.dumps(
+                            tc_args if tc_args is not None else {}, ensure_ascii=False
+                        )
+                    tc_id = tc.get("id") if isinstance(tc.get("id"), str) else ""
+                    prefix = f"tool_call[id={tc_id}]" if tc_id else "tool_call"
+                    lines.append(f"{prefix}: {tc_name}({tc_args})")
+            text_blocks.append("assistant:\n" + "\n".join(lines))
+            grok_parts.append("assistant:\n" + "\n".join(lines))
+            continue
         if role not in {"system", "user", "assistant", "developer"}:
             raise GatewayError(
                 400,
@@ -437,13 +731,25 @@ def build_turn(payload: dict[str, Any], *, preamble: bool, family: str, cwd: str
         pieces = _split_content(message.get("content"), image_mode=image_mode)
         shown: list[str] = []
         labeled = False
+        grok_labeled = False
         for piece in pieces:
             if isinstance(piece, InlineImage):
                 images.append(piece)
+                if family == "grok":
+                    if not grok_labeled:
+                        grok_parts.append(f"{role}:")
+                        grok_labeled = True
+                    grok_parts.append(piece)
                 shown.append("[image]")
                 claude_blocks.append(_claude_image(piece))
                 continue
             shown.append(piece)
+            if family == "grok":
+                if not grok_labeled:
+                    grok_parts.append(f"{role}:\n{piece}")
+                    grok_labeled = True
+                elif piece:
+                    grok_parts.append(piece)
             if not labeled:
                 claude_blocks.append({"type": "text", "text": f"{role}:\n{piece}"})
                 labeled = True
@@ -452,10 +758,36 @@ def build_turn(payload: dict[str, Any], *, preamble: bool, family: str, cwd: str
         text_blocks.append(f"{role}:\n" + "\n".join(shown))
     if len(images) > _MAX_IMAGES:
         raise _invalid_image(f"at most {_MAX_IMAGES} images per request")
+    json_schema: str | None = None
+    if grok_tools is not None:
+        tools, mode, forced_name = grok_tools
+        tools_block = _format_grok_tools_block(tools, mode, forced_name)
+        text_blocks.append(tools_block)
+        grok_parts.append(tools_block)
+        json_schema = _grok_tool_json_schema(tools, mode, forced_name)
+    schema_kind = "tools" if json_schema is not None else None
+    if family == "grok" and json_schema is None:
+        json_schema = _grok_response_schema(payload)
+        if json_schema is not None:
+            schema_kind = "format"
     prompt = "\n\n".join(text_blocks)
     if family == "grok":
-        _write_prompt(cwd, prompt)
-        return CliTurn(stdin="", image_paths=(), stream_json_input=False)
+        prompt_name = "prompt.txt"
+        if images:
+            # grok reads --prompt-file as ACP content blocks only when the file
+            # ends in .json; a .txt file arrives as literal JSON text and the
+            # image is never seen. A file also keeps large screenshots clear of
+            # macOS ARG_MAX (1 MiB), unlike --prompt-json.
+            prompt = json.dumps(_grok_acp_blocks(grok_parts), ensure_ascii=False)
+            prompt_name = "prompt.json"
+        _write_prompt(cwd, prompt, prompt_name)
+        return CliTurn(
+            stdin="",
+            image_paths=(),
+            stream_json_input=False,
+            json_schema=json_schema,
+            schema_kind=schema_kind,
+        )
     if family == "antigravity":
         stdin = json.dumps(
             {"event": "user", "message": {"content": prompt}},
@@ -478,6 +810,111 @@ def build_turn(payload: dict[str, Any], *, preamble: bool, family: str, cwd: str
     return CliTurn(stdin=prompt, image_paths=paths, stream_json_input=False)
 
 
+def _parse_grok_structured(
+    stdout: str,
+) -> tuple[str | None, list[dict[str, Any]], dict[str, int], str | None]:
+    """Parse grok --output-format json --json-schema into (content, tool_calls, usage, error)."""
+    events = _events(stdout)
+    structured: dict[str, Any] | None = None
+    usage: dict[str, int] = {}
+    error: str | None = None
+    fallback_text = ""
+    for event in events:
+        if event.get("type") == "error" or event.get("is_error") is True:
+            msg = event.get("message") or event.get("error")
+            error = msg if isinstance(msg, str) and msg.strip() else "grok turn failed"
+        raw_usage = event.get("usage")
+        if isinstance(raw_usage, dict):
+            usage = _usage(raw_usage)
+        so = event.get("structuredOutput")
+        if isinstance(so, dict):
+            structured = so
+        if event.get("type") == "text" and isinstance(event.get("data"), str):
+            fallback_text += event["data"]
+        elif event.get("type") is None and isinstance(event.get("text"), str):
+            fallback_text = event["text"]
+    if structured is None and fallback_text.strip():
+        try:
+            parsed = json.loads(fallback_text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and ("tool_calls" in parsed or "content" in parsed):
+            structured = parsed
+    if structured is None:
+        return None, [], usage, error
+    raw_content = structured.get("content")
+    content = raw_content if isinstance(raw_content, str) else None
+    calls: list[dict[str, Any]] = []
+    raw_calls = structured.get("tool_calls")
+    if isinstance(raw_calls, list):
+        for item in raw_calls:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            raw_args = item.get("arguments_json")
+            if raw_args is None and "arguments" in item:
+                raw_args = item.get("arguments")
+            if isinstance(raw_args, str):
+                args_str = raw_args
+            else:
+                args_str = json.dumps(raw_args if raw_args is not None else {}, ensure_ascii=False)
+            calls.append(
+                {
+                    "id": "call_" + uuid.uuid4().hex[:24],
+                    "type": "function",
+                    "function": {"name": name.strip(), "arguments": args_str},
+                }
+            )
+    return content, calls, usage, error
+
+
+def _parse_grok_format(stdout: str) -> tuple[str | None, dict[str, int], str | None]:
+    """Parse grok --json-schema output for a response_format request into JSON text."""
+    structured: Any = None
+    usage: dict[str, int] = {}
+    error: str | None = None
+    fallback_text = ""
+    for event in _events(stdout):
+        if event.get("type") == "error" or event.get("is_error") is True:
+            msg = event.get("message") or event.get("error")
+            error = msg if isinstance(msg, str) and msg.strip() else "grok turn failed"
+        raw_usage = event.get("usage")
+        if isinstance(raw_usage, dict):
+            usage = _usage(raw_usage)
+        if "structuredOutput" in event and event["structuredOutput"] is not None:
+            structured = event["structuredOutput"]
+        if event.get("type") == "text" and isinstance(event.get("data"), str):
+            fallback_text += event["data"]
+        elif event.get("type") is None and isinstance(event.get("text"), str):
+            fallback_text = event["text"]
+    if structured is None and fallback_text.strip():
+        try:
+            structured = json.loads(fallback_text)
+        except ValueError:
+            return fallback_text, usage, error
+    if structured is None:
+        return None, usage, error
+    if isinstance(structured, str):
+        return structured, usage, error
+    return json.dumps(structured, ensure_ascii=False), usage, error
+
+
+def _message_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for part in content:
+        if isinstance(part, str):
+            parts.append(part)
+        elif isinstance(part, dict) and isinstance(part.get("text"), str):
+            parts.append(part["text"])
+    return "\n".join(parts)
+
+
 def _split_content(content: object, *, image_mode: str) -> list[str | InlineImage]:
     if content is None:
         return []
@@ -498,7 +935,8 @@ def _split_content(content: object, *, image_mode: str) -> list[str | InlineImag
                 raise _unsupported_images()
             pieces.append(_inline_image(part))
             continue
-        if kind in {None, "text"} and isinstance(part.get("text"), str):
+        text_kinds = {None, "text", "input_text", "output_text"}
+        if kind in text_kinds and isinstance(part.get("text"), str):
             pieces.append(part["text"])
             continue
         raise _unsupported_content()
@@ -559,8 +997,14 @@ def _image_from_url(url: str) -> InlineImage:
     return InlineImage(media_type=media, data=compact)
 
 
-def _write_prompt(cwd: str, prompt: str) -> None:
-    path = Path(cwd) / "prompt.txt"
+def _grok_prompt_path(cwd: str) -> Path:
+    """prompt.json holds ACP blocks for image turns; otherwise the plain prompt.txt."""
+    blocks = Path(cwd) / "prompt.json"
+    return blocks if blocks.is_file() else Path(cwd) / "prompt.txt"
+
+
+def _write_prompt(cwd: str, prompt: str, name: str = "prompt.txt") -> None:
+    path = Path(cwd) / name
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         os.write(fd, prompt.encode("utf-8"))
@@ -683,6 +1127,101 @@ def _completion(model: str, text: str, usage: dict[str, int]) -> bytes:
     return json.dumps(body, ensure_ascii=False).encode("utf-8")
 
 
+def _completion_tool_calls(
+    model: str,
+    content: str | None,
+    calls: list[dict[str, Any]],
+    usage: dict[str, int],
+) -> bytes:
+    prompt = _count(usage.get("input_tokens"))
+    completion = _count(usage.get("output_tokens"))
+    body = {
+        "id": "chatcmpl-" + uuid.uuid4().hex[:24],
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": content if (isinstance(content, str) and content) else None,
+                    "tool_calls": calls,
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": prompt + completion,
+        },
+    }
+    return json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
+async def _tool_calls_stream(
+    model: str,
+    content: str | None,
+    calls: list[dict[str, Any]],
+    usage: dict[str, int] | None = None,
+) -> AsyncIterator[bytes]:
+    completion_id = "chatcmpl-" + uuid.uuid4().hex[:24]
+    created = int(time.time())
+    yield _sse(
+        model,
+        completion_id=completion_id,
+        created=created,
+        delta={"role": "assistant"},
+        finish=None,
+    )
+    if isinstance(content, str) and content:
+        yield _sse(
+            model,
+            completion_id=completion_id,
+            created=created,
+            delta={"content": content},
+            finish=None,
+        )
+    yield _sse(
+        model,
+        completion_id=completion_id,
+        created=created,
+        delta={"tool_calls": [{"index": i, **call} for i, call in enumerate(calls)]},
+        finish=None,
+    )
+    yield _sse(model, completion_id=completion_id, created=created, delta={}, finish="tool_calls")
+    if usage is not None:
+        yield _usage_chunk(model, completion_id, created, usage)
+    yield b"data: [DONE]\n\n"
+
+
+async def _text_stream(
+    model: str, text: str, usage: dict[str, int] | None = None
+) -> AsyncIterator[bytes]:
+    completion_id = "chatcmpl-" + uuid.uuid4().hex[:24]
+    created = int(time.time())
+    yield _sse(
+        model,
+        completion_id=completion_id,
+        created=created,
+        delta={"role": "assistant"},
+        finish=None,
+    )
+    if text:
+        yield _sse(
+            model,
+            completion_id=completion_id,
+            created=created,
+            delta={"content": text},
+            finish=None,
+        )
+    yield _sse(model, completion_id=completion_id, created=created, delta={}, finish="stop")
+    if usage is not None:
+        yield _usage_chunk(model, completion_id, created, usage)
+    yield b"data: [DONE]\n\n"
+
+
 def _sse(
     model: str,
     *,
@@ -723,8 +1262,23 @@ class SubscriptionBackend:
         return _dedupe((model_for(self.id), *self.fixed_models))
 
     async def model_reachable(self, model: str) -> bool | None:
-        """A CLI resolves the model itself, so a list check would not be honest."""
-        return None
+        """Whether the already-cached CLI model list includes this id.
+
+        Do not start a completion here. ``/health`` is polled about once a
+        minute, and a ``grok -p`` readiness turn takes the same subscription
+        process a user reply is waiting on.
+        """
+        if self.id != "grok-build":
+            return None
+        described = await asyncio.to_thread(self.describe)
+        if described.get("login") == "missing":
+            return False
+        if described.get("ready") is not True:
+            return None
+        discovered = {str(item) for item in (described.get("discovered_models") or ())}
+        if discovered:
+            return model in discovered
+        return model in set(self.fixed_catalog())
 
     def describe(self) -> dict[str, Any]:
         binary = cli_exec.resolve_binary(self.bin_env, self.command)
@@ -881,21 +1435,47 @@ class SubscriptionBackend:
         if binary is None:
             raise self._missing_cli()
         model = _require_model(payload.get("model"), model_for(self.id))
+        from nexus.request_trace import note_sent
+
+        note_sent(model)
         cwd = tempfile.mkdtemp(prefix="os3-cli-")
         handed_off = False
         try:
             turn = build_turn(payload, preamble=self.preamble, family=self.family, cwd=cwd)
+            structured_mode = self.family == "grok" and turn.json_schema is not None
+            format_mode = structured_mode and turn.schema_kind == "format"
+            grok = self.family == "grok"
+            stops = _grok_stop_sequences(payload) if grok else ()
+            wants_usage = grok and stream and _wants_usage(payload)
             argv = self.argv(
                 binary,
                 model,
                 cwd,
-                stream=stream,
+                stream=False if structured_mode else stream,
                 image_paths=list(turn.image_paths),
                 stream_json_input=turn.stream_json_input,
             )
+            if grok:
+                effort = _grok_effort(payload)
+                if effort is not None:
+                    argv = [*argv, "--reasoning-effort", effort]
+            if structured_mode and turn.json_schema is not None:
+                argv = [*argv, "--json-schema", turn.json_schema]
+                if not format_mode and "--system-prompt-override" in argv:
+                    idx = argv.index("--system-prompt-override")
+                    if idx + 1 < len(argv):
+                        argv[idx + 1] = _GROK_TOOL_SYSTEM
             env = cli_exec.child_env(binary)
-            if stream:
-                upstream = await self._open_stream(argv, turn.stdin, env, cwd, model)
+            if stream and not structured_mode:
+                upstream = await self._open_stream(
+                    argv,
+                    turn.stdin,
+                    env,
+                    cwd,
+                    model,
+                    stops=stops,
+                    include_usage=wants_usage,
+                )
                 handed_off = True
                 return upstream
             try:
@@ -908,9 +1488,67 @@ class SubscriptionBackend:
                 )
             except cli_exec.CliSpawnError:
                 raise self._missing_cli() from None
+            if format_mode:
+                text, usage, error = _parse_grok_format(result.stdout)
+                if not text:
+                    raise self._failure(
+                        result.returncode,
+                        result.stderr,
+                        result.stdout,
+                        error or "CLI returned no structured output",
+                    )
+                text = _cut_at_stop(text, stops)
+                if stream:
+                    return ChatUpstream(
+                        status_code=200,
+                        media_type="text/event-stream",
+                        stream=_text_stream(model, text, usage if wants_usage else None),
+                    )
+                return ChatUpstream(
+                    status_code=200,
+                    media_type="application/json",
+                    body=_completion(model, text, usage),
+                )
+            if structured_mode:
+                content, calls, usage, error = _parse_grok_structured(result.stdout)
+                if calls:
+                    if stream:
+                        return ChatUpstream(
+                            status_code=200,
+                            media_type="text/event-stream",
+                            stream=_tool_calls_stream(
+                                model, content, calls, usage if wants_usage else None
+                            ),
+                        )
+                    return ChatUpstream(
+                        status_code=200,
+                        media_type="application/json",
+                        body=_completion_tool_calls(model, content, calls, usage),
+                    )
+                if content is not None:
+                    content = _cut_at_stop(content, stops)
+                    if stream:
+                        return ChatUpstream(
+                            status_code=200,
+                            media_type="text/event-stream",
+                            stream=_text_stream(model, content, usage if wants_usage else None),
+                        )
+                    return ChatUpstream(
+                        status_code=200,
+                        media_type="application/json",
+                        body=_completion(model, content, usage),
+                    )
+                raise self._failure(
+                    result.returncode,
+                    result.stderr,
+                    result.stdout,
+                    error or "CLI returned no structured output",
+                )
             text, usage, error = parse_cli_stdout(self.family, result.stdout)
             if not text:
                 raise self._failure(result.returncode, result.stderr, result.stdout, error)
+            if stops:
+                text = _cut_at_stop(text, stops)
             return ChatUpstream(
                 status_code=200,
                 media_type="application/json",
@@ -927,6 +1565,9 @@ class SubscriptionBackend:
         env: dict[str, str],
         cwd: str,
         model: str,
+        *,
+        stops: tuple[str, ...] = (),
+        include_usage: bool = False,
     ) -> ChatUpstream:
         try:
             proc = await cli_exec.start(
@@ -1011,25 +1652,44 @@ class SubscriptionBackend:
 
         async def gen() -> AsyncIterator[bytes]:
             try:
-                yield _sse(
-                    model,
-                    completion_id=completion_id,
-                    created=created,
-                    delta={"role": "assistant", "content": first},
-                    finish=None,
-                )
-                while True:
-                    item = await queue.get()
-                    if item is _END or isinstance(item, GatewayError):
-                        break
-                    if isinstance(item, str) and item:
-                        yield _sse(
-                            model,
-                            completion_id=completion_id,
-                            created=created,
-                            delta={"content": item},
-                            finish=None,
-                        )
+                if stops:
+                    # A stop sequence can straddle two CLI deltas, so hold text
+                    # back until the turn ends, then cut it at the first stop.
+                    parts = [first]
+                    while True:
+                        item = await queue.get()
+                        if item is _END or isinstance(item, GatewayError):
+                            break
+                        if isinstance(item, str) and item:
+                            parts.append(item)
+                    text = _cut_at_stop("".join(parts), stops)
+                    yield _sse(
+                        model,
+                        completion_id=completion_id,
+                        created=created,
+                        delta={"role": "assistant", "content": text},
+                        finish=None,
+                    )
+                else:
+                    yield _sse(
+                        model,
+                        completion_id=completion_id,
+                        created=created,
+                        delta={"role": "assistant", "content": first},
+                        finish=None,
+                    )
+                    while True:
+                        item = await queue.get()
+                        if item is _END or isinstance(item, GatewayError):
+                            break
+                        if isinstance(item, str) and item:
+                            yield _sse(
+                                model,
+                                completion_id=completion_id,
+                                created=created,
+                                delta={"content": item},
+                                finish=None,
+                            )
                 yield _sse(
                     model,
                     completion_id=completion_id,
@@ -1037,6 +1697,9 @@ class SubscriptionBackend:
                     delta={},
                     finish="stop",
                 )
+                if include_usage:
+                    usage = state["usage"] if isinstance(state.get("usage"), dict) else {}
+                    yield _usage_chunk(model, completion_id, created, usage)
                 yield b"data: [DONE]\n\n"
             finally:
                 task.cancel()
@@ -1423,8 +2086,10 @@ class CopilotCliBackend(SubscriptionBackend):
 class GrokBuildBackend(SubscriptionBackend):
     """xAI Grok Build CLI. Distinct from the API-key `xai` backend.
 
-    The CLI reference one-shot is `grok -p`. The prompt is that argument.
-    `-m` selects the model. Streaming uses `streaming-json`. `--sandbox
+    The one-shot is `--prompt-file` plus `--verbatim`, not `grok -p`. OS3
+    worker transcripts overflow macOS `ARG_MAX` when stuffed into `-p`, and
+    Grok then answers as if the request was truncated. `-m` selects the model.
+    Streaming uses `streaming-json`. `--sandbox
     read-only` is the documented profile that blocks child network and limits
     writes. There is no status or whoami command. The dry probe is
     `grok models`, which lists models and does not start a completion. It
@@ -1466,11 +2131,10 @@ class GrokBuildBackend(SubscriptionBackend):
     ) -> list[str]:
         del image_paths, stream_json_input
         output = "streaming-json" if stream else "json"
-        prompt = (Path(cwd) / "prompt.txt").read_text(encoding="utf-8")
         return [
             binary,
-            "-p",
-            prompt,
+            "--prompt-file",
+            str(_grok_prompt_path(cwd)),
             "--output-format",
             output,
             "-m",
@@ -1481,7 +2145,15 @@ class GrokBuildBackend(SubscriptionBackend):
             "read-only",
             "--max-turns",
             "1",
+            "--tools",
+            "",
+            "--no-plan",
+            "--disable-web-search",
+            "--no-subagents",
             "--no-auto-update",
+            "--verbatim",
+            "--system-prompt-override",
+            _GROK_OS3_SYSTEM,
         ]
 
 

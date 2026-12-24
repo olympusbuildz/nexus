@@ -24,8 +24,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from nexus import usage
-from nexus.backend_state import READY, base_state
+from nexus import readiness_evidence, usage
+from nexus.backend_state import CLI_MISSING, NOT_CONFIGURED, NOT_LOGGED_IN, base_state
 from nexus.backends.base import Backend, ChatUpstream
 from nexus.config import (
     BACKEND_IDS,
@@ -55,6 +55,24 @@ _NO_IMAGES = frozenset({"grok-build", "antigravity"})
 _IMAGE_PARTS = frozenset({"image_url", "input_image", "image"})
 _MAX_COOLDOWN_S = 86400.0
 _OFF = {"off", "none", "0", "false", "no"}
+
+# Why a fallback was not handed the request. Each cause gets its own words: a text
+# request must never be told a backend "does not take images", and a dead key or a
+# retired model must not be reported as a request-shape problem.
+SKIP_IMAGES = "this model does not take images"
+SKIP_TOOLS = "a command-line backend cannot be handed tool calls"
+SKIP_NO_CREDENTIAL = "no credential is configured for it"
+SKIP_NOT_SIGNED_IN = "its command line is not signed in"
+SKIP_MISSING_CLI = "its command line is not installed"
+SKIP_MODEL = "model retired or not available"
+SKIP_REQUEST = "it refused this request"
+SKIP_UNKNOWN = "cannot serve this request"
+
+_REASON_CODES = {
+    readiness_evidence.CREDENTIAL_REJECTED: "credential rejected",
+    readiness_evidence.MODEL_UNAVAILABLE: "model retired or not available",
+    readiness_evidence.UPSTREAM_FAILED: "upstream failure",
+}
 
 
 @dataclass(frozen=True)
@@ -315,19 +333,30 @@ class FailoverBackend:
         )
 
     async def open_chat(self, payload: dict[str, Any], *, stream: bool) -> ChatUpstream:
+        from nexus.request_trace import current, traced_open
+
+        trace = current()
+        if trace is not None and trace.primary is None:
+            trace.primary = self._primary.id
         primary_id = self._primary.id
         self._bench_if_nearly_spent(primary_id)
-        tools = bool(payload.get("tools"))
+        tools = bool(payload.get("tools") or payload.get("functions"))
         images = _has_image(payload.get("messages"))
-        order = [
-            n
-            for n in self._chain
-            if not self._state.cooling(n)
-            and (n == primary_id or _can_serve(n, tools=tools, images=images))
-        ]
+        skipped: list[tuple[str, str]] = []
+        order: list[str] = []
+        for name in self._chain:
+            if self._state.cooling(name):
+                continue
+            if name != primary_id:
+                reason = _cannot_serve(name, tools=tools, images=images, payload=payload)
+                if reason is not None:
+                    logger.info("fallback skip %s: %s", name, reason)
+                    skipped.append((name, reason))
+                    continue
+            order.append(name)
         if (
             primary_id in order
-            and not _can_serve(primary_id, tools=tools, images=images)
+            and _cannot_serve(primary_id, tools=tools, images=images, payload=payload) is not None
             and any(n != primary_id for n in order)
         ):
             # A CLI primary refuses tools (and some refuse images) with a 400.
@@ -335,20 +364,23 @@ class FailoverBackend:
             logger.info("primary %s cannot serve this request; using the chain", primary_id)
             order.remove(primary_id)
         failures: list[tuple[str, str, str]] = []
-        skipped: list[str] = []
         last: GatewayError | None = None
         for name in order:
             first = name == primary_id
             backend = self._primary if first else self._resolve(name)
-            if not first and not await _present(backend):
-                continue
+            if not first:
+                reason = await _unusable_reason(backend)
+                if reason is not None:
+                    logger.info("fallback skip %s: %s", name, reason)
+                    skipped.append((name, reason))
+                    continue
             body = payload if first else {**payload, "model": backend_model(name)}
             if images and not first and not await _takes_images(backend, body["model"]):
-                logger.info("fallback skip %s: model does not take images", name)
-                skipped.append(name)
+                logger.info("fallback skip %s: %s", name, SKIP_IMAGES)
+                skipped.append((name, SKIP_IMAGES))
                 continue
             try:
-                upstream = await backend.open_chat(body, stream=stream)
+                upstream = await traced_open(backend, body, stream=stream)
             except GatewayError as exc:
                 kind = classify_failure(exc)
                 if kind in (OUT_OF_QUOTA, RATE_LIMITED):
@@ -356,28 +388,42 @@ class FailoverBackend:
                     until = self._state.start_cooldown(name, self._pause(exc, kind), kind)
                     failures.append((name, until, kind))
                     continue
+                if not first:
+                    dead = _dead_fallback(exc)
+                    if dead is not None:
+                        reason, evidence_reason = dead
+                        readiness_evidence.record(
+                            name, ok=False, reason=evidence_reason, detail=reason
+                        )
+                        logger.info("fallback skip %s: %s", name, reason)
+                        skipped.append((name, reason))
+                        continue
                 if kind == UNSUPPORTED and not first:
-                    skipped.append(name)
+                    reason = _refusal_reason(exc)
+                    logger.info("fallback skip %s: %s", name, reason)
+                    skipped.append((name, reason))
                     continue
                 raise
             self._served(name, backend, body, failures, first)
             return upstream
         if not failures:
-            return await self._primary.open_chat(payload, stream=stream)
+            return await traced_open(self._primary, payload, stream=stream)
         assert last is not None
         if len(failures) == 1:
             if skipped:
                 extra = dict(last.extra or {})
-                extra["fallback"] = {"tried": [failures[0][0]], "skipped": skipped}
+                extra["fallback"] = {
+                    "tried": [failures[0][0]],
+                    "skipped": [name for name, _ in skipped],
+                    "skipped_reasons": dict(skipped),
+                }
                 extra["hint"] = (
-                    f"{extra.get('hint', '').rstrip()} Fallback skipped "
-                    f"{', '.join(skipped)}: its model does not take images (or cannot be "
-                    "served this request)."
+                    f"{extra.get('hint', '').rstrip()} {_skipped_sentence(skipped)}"
                 ).strip()
                 last.extra = extra
             raise last
         tried = [name for name, _, _ in failures]
-        note = f" Skipped (cannot serve this request): {', '.join(skipped)}." if skipped else ""
+        note = f" {_skipped_sentence(skipped)}" if skipped else ""
         raise GatewayError(
             429,
             "Every backend in the fallback chain is out of quota or rate limited",
@@ -389,7 +435,11 @@ class FailoverBackend:
                     "Wait for a window to reset, add a backend to NEXUS_FALLBACK, "
                     "or GET /health to see when each is due back."
                 ),
-                "fallback": {"tried": tried, "skipped": skipped},
+                "fallback": {
+                    "tried": tried,
+                    "skipped": [name for name, _ in skipped],
+                    "skipped_reasons": dict(skipped),
+                },
             },
         )
 
@@ -436,20 +486,94 @@ async def _takes_images(backend: Backend, model: object) -> bool:
         return False
 
 
-def _can_serve(name: str, *, tools: bool, images: bool) -> bool:
+def _can_serve(
+    name: str, *, tools: bool, images: bool, payload: dict[str, Any] | None = None
+) -> bool:
     """False for a backend that is known to refuse what this request carries."""
+    return _cannot_serve(name, tools=tools, images=images, payload=payload) is None
+
+
+def _cannot_serve(
+    name: str, *, tools: bool, images: bool, payload: dict[str, Any] | None = None
+) -> str | None:
+    """Why this request shape cannot reach ``name`` at all, or None when it can."""
     if tools and name in CLI_BIN_ENV:
-        return False
-    return not (images and name in _NO_IMAGES)
+        # Grok Build answers OS3 tool-shaped turns in text (it cannot execute
+        # Cipher schemas). Keep it on the request so ChatGPT is never used.
+        if canonical_backend(name) == "grok-build":
+            return None
+        return SKIP_TOOLS
+    if images and name in _NO_IMAGES:
+        return SKIP_IMAGES
+    return None
 
 
-async def _present(backend: Backend) -> bool:
-    """Usable by the row /health shows: CLI present and signed in, or a key set."""
+async def _unusable_reason(backend: Backend) -> str | None:
+    """Why a fallback cannot be handed this request, or None when it may be.
+
+    It refuses a backend with no credential at all, and one whose last check or
+    last request proved the credential or the model is dead, so the error can say
+    that instead of blaming the request shape.
+    """
     try:
         row = await asyncio.to_thread(backend.describe)
     except Exception:
-        return False
-    return base_state(row) == READY
+        return f"it could not be checked ({SKIP_UNKNOWN})"
+    state = base_state(row)
+    if state == NOT_CONFIGURED:
+        return SKIP_NO_CREDENTIAL
+    if state == CLI_MISSING:
+        return f"its command line is not installed ({SKIP_MISSING_CLI})"
+    if state == NOT_LOGGED_IN:
+        return f"its command line is not signed in ({SKIP_NOT_SIGNED_IN})"
+    found = readiness_evidence.lookup(backend.id)
+    if found is not None and not found.ok:
+        return f"{found.detail} ({_REASON_CODES.get(found.reason, SKIP_UNKNOWN)})"
+    return None
+
+
+def _refusal_reason(exc: GatewayError) -> str:
+    """Why a fallback answered with a refusal, in words that match the cause."""
+    code = str(exc.code)
+    upstream = exc.extra.get("upstream") if isinstance(exc.extra, dict) else None
+    status = upstream.get("upstream_status") if isinstance(upstream, dict) else None
+    if code in {"images_not_supported", "image_url_unsupported"}:
+        return SKIP_IMAGES
+    if code == "tools_not_supported":
+        return SKIP_TOOLS
+    if status == 404 or "model" in code:
+        return f"its model is retired or not offered to this account ({SKIP_MODEL})"
+    return f"it refused the request ({code or SKIP_REQUEST})"
+
+
+def _dead_fallback(exc: GatewayError) -> tuple[str, str] | None:
+    """(reason, evidence code) when a fallback's own credential or model is dead.
+
+    A refused key or a model the account cannot reach is not this request's fault,
+    so the next backend in the chain still gets its turn and the error says what
+    actually happened. Anything else is raised as before.
+    """
+    upstream = exc.extra.get("upstream") if isinstance(exc.extra, dict) else None
+    status = upstream.get("upstream_status") if isinstance(upstream, dict) else None
+    if status in {401, 403}:
+        return (
+            f"the provider refused its credential (HTTP {status})",
+            readiness_evidence.CREDENTIAL_REJECTED,
+        )
+    if status == 404:
+        return (
+            "its model is retired or not offered to this account (HTTP 404)",
+            readiness_evidence.MODEL_UNAVAILABLE,
+        )
+    return None
+
+
+def _skipped_sentence(skipped: list[tuple[str, str]]) -> str:
+    """One sentence naming each skipped backend and its own reason."""
+    if not skipped:
+        return ""
+    parts = [f"{name} ({reason})" for name, reason in skipped]
+    return f"Fallback skipped {'; '.join(parts)}."
 
 
 def with_fallback(

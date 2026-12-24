@@ -2,7 +2,7 @@
 
 This page is client wiring. The install and the first-time Rabbit OS3 walkthrough are in the [README](README.md). Backends, provider terms and settings are in [docs/backends.md](docs/backends.md).
 
-**Which backends work with Rabbit OS3.** OS3 Local and Cipher send tool definitions on their main chat, worker and computer-use requests. Every plan CLI backend (`codex`, `claude-code`, `copilot`, `grok-build`, `antigravity`) refuses tools with HTTP 400 `tools_not_supported`, so OS3 cannot use them. For OS3 use an API-key backend (`openrouter`, `openai`, `anthropic`, `xai`, `nous`) or `chatgpt` (a ChatGPT plan login, at your own risk). OS3 and Cursor are clients, not backends. The risk of using a subscription is in [docs/backends.md](docs/backends.md#provider-risk).
+**Which backends work with Rabbit OS3.** OS3 Local and Cipher send tool definitions on their main chat. `grok-build` returns those client tool calls as OpenAI `tool_calls` (via `grok --json-schema`) for OS3 to run; it never executes them itself. The other plan CLIs (`codex`, `claude-code`, `copilot`, `antigravity`) refuse tools with HTTP 400 `tools_not_supported`. API-key backends (`openrouter`, `openai`, `anthropic`, `xai`, `nous`) and `chatgpt` also accept tools. OS3 and Cursor are clients, not backends. The risk of using a subscription is in [docs/backends.md](docs/backends.md#provider-risk).
 
 Nexus has to be running. On a clean Mac or Linux host:
 
@@ -97,7 +97,7 @@ This table is the contract. Status payloads do not advertise it.
 | `codex` | **400** `tools_not_supported` | **400** `tools_not_supported` | data URLs are temp files on repeated `codex exec --image`. Remote URLs are **400** `image_url_unsupported` (not fetched). Images attach to that exec turn, not to an earlier history turn |
 | `claude-code` | **400** `tools_not_supported` | **400** `tools_not_supported` | data URLs are stream-json image blocks (`--input-format stream-json`). Built-in CLI tools stay off. Remote URLs are **400** `image_url_unsupported` |
 | `copilot` (alias `github-copilot`) | **400** `tools_not_supported` | **400** `tools_not_supported` | data URLs are temp files on repeated `--attachment`. Remote URLs are **400** `image_url_unsupported` |
-| `grok-build` (alias `grok-cli`) | **400** `tools_not_supported` | **400** `tools_not_supported` | **400** `images_not_supported`. Headless input is text. `grok` remains the xAI API |
+| `grok-build` (alias `grok-cli`) | returned as OpenAI `tool_calls` (via `grok --json-schema`); Nexus never runs them | returned as OpenAI `tool_calls`; earlier calls and results stay in the prompt | inline data URLs go to `grok` as image blocks. Remote URLs are **400** `image_url_unsupported` (not fetched). `grok` remains the xAI API |
 | `antigravity` (alias `agy`) | **400** `tools_not_supported` | **400** `tools_not_supported` | **400** `images_not_supported`. Headless stdin is text. Not the retired consumer Gemini CLI |
 
 Free and small models often get OS3's strict tool calls slightly wrong. On `POST /v1/chat/completions` and `POST /v1/messages` with `tools`, streaming or not (on `/v1/messages` only for backends reached through chat; the native `anthropic` backend is forwarded untouched), Nexus checks each returned call (every call in a turn) against the tool schemas in the request: the tool exists, the arguments are a JSON object, required fields are present, and types and enums match. It fixes only what is mechanical, before OS3 sees it:
@@ -142,7 +142,7 @@ Matching is an exact, trimmed, case-insensitive comparison against the list (the
 
 ## ChatGPT plan with tools
 
-OS3's main chat, worker and computer-use requests carry `tools`, and subscription CLI backends refuse tools. To run OS3 on a ChatGPT plan, use the `chatgpt` backend (at your own risk; see [ChatGPT plan backend](docs/backends.md#chatgpt-plan-backend)), not `codex`:
+OS3's main chat, worker and computer-use requests carry `tools`, and most subscription CLI backends refuse tools (`grok-build` is the exception). To run OS3 on a ChatGPT plan, use the `chatgpt` backend (at your own risk; see [ChatGPT plan backend](docs/backends.md#chatgpt-plan-backend)), not `codex`:
 
 ```bash
 codex login                       # choose Sign in with ChatGPT, once
@@ -185,7 +185,8 @@ Both are read on every request; no restart is needed. `NEXUS_FALLBACK=off` turns
 - **Only a limit fails over.** HTTP 429 or a provider quota/credit body from an API backend, or the "usage limit reached" output of a subscription CLI. A rejected key, a logged-out CLI, a bad request, a timeout, or a 5xx is returned to OS3 as before. CLI wording changes; a message Nexus does not recognise is not retried.
 - **A rate limit is not a spent plan.** A 429 with no quota or credit body (and a CLI "rate limit" or `RESOURCE_EXHAUSTED` with no quota wording) is a per-minute style limit: the request moves on, but that backend sits out only the upstream's `Retry-After`, or 60 s without one (never more than the cooldown). Only a real quota or usage-limit signal gets the long cooldown.
 - **Before the first byte only.** The retry happens before anything is streamed to the client. A stream that dies half-way is not retried.
-- **Present, capable backends only.** A backend whose CLI is missing or signed out, or whose key is absent, is skipped. So is one that cannot serve the request: a request with `tools` never goes to a subscription CLI, and one with an image never goes to `grok-build` or `antigravity`. If a fallback still refuses (`tools_not_supported`, `images_not_supported`, `image_url_unsupported`, or the model is not found there), it is skipped with no cooldown and the walk continues. The active backend's own refusals are returned as before.
+- **Present, capable backends only.** A backend whose CLI is missing or signed out, or whose key is absent, is skipped. So is one that cannot serve the request: a request with `tools` never goes to a subscription CLI other than `grok-build`, and one with an image never goes to `grok-build` or `antigravity` as a fallback. If a fallback still refuses (`tools_not_supported`, `images_not_supported`, `image_url_unsupported`, or the model is not found there), it is skipped with no cooldown and the walk continues. The active backend's own refusals are returned as before.
+- **The skip reason is the real one.** Each skipped backend is named with its own cause under `fallback.skipped_reasons`, and the hint says the same thing in words: a refused credential (`the provider refused its credential (HTTP 401)`), a retired or unavailable model, a request shape the backend cannot take (tools to a CLI, images to a text-only model), a missing credential, or a CLI that is not installed or not signed in. A text request is never told a fallback "does not take images". A fallback whose own credential or model is dead is skipped and the walk continues, so one dead backend in the chain does not fail the request.
 - **Cooldown.** An exhausted backend is skipped for the cooldown, then tried first again. State is in memory and resets on restart. A failover is counted and logged only when a backend answers.
 - **Models.** Each backend uses its own model: the one saved for it, or its default. The model OS3 asked for, per-role models, and `NEXUS_MODEL` apply to the active backend only.
 - **All exhausted.** If every backend that was tried hits a limit, OS3 gets **429** `fallback_exhausted` with a hint naming what was tried. If nothing else could serve, OS3 gets the active backend's own error.
@@ -242,7 +243,7 @@ On OpenRouter, a model id with no `/` that starts with `claude` is sent upstream
 
 On native Anthropic they are forwarded with the JSON body. A model id prefixed `anthropic/` is stripped before the upstream call. Use an Anthropic model id (`claude-sonnet-4-5` unless you set `NEXUS_MODEL`). OpenAI and xAI do not rewrite model ids.
 
-On the subscription CLIs, the translated route accepts text. Codex, Claude Code, and Copilot also accept inline screenshots. Grok Build and Antigravity return 400 for images. Client tool calls return 400. `max_tokens` is not enforced on the CLI. Using a personal subscription through the official CLI can violate that provider's terms. See [Provider risk](docs/backends.md#provider-risk).
+On the subscription CLIs, the translated route accepts text. Codex, Claude Code, Copilot, and Grok Build also accept inline screenshots. Antigravity returns 400 for images. Client tool calls return 400, except on Grok Build, which returns them as OpenAI `tool_calls`. `max_tokens` is not enforced on the CLI. Using a personal subscription through the official CLI can violate that provider's terms. See [Provider risk](docs/backends.md#provider-risk).
 
 ## curl
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { EMPTY_HEALTH, READY_HEALTH } from '../test/door';
-import { deriveStatus, nothingSetUp, servable, envKeyWarning, failoverNote } from './status';
+import { STATE_LABELS, deriveStatus, nothingSetUp, servable, envKeyWarning, failoverNote } from './status';
 
 const stateOf = (health: Parameters<typeof deriveStatus>[0], id: string) =>
   deriveStatus(health).backends.find((b) => b.id === id);
@@ -75,6 +75,58 @@ describe('deriveStatus', () => {
   it('reports nothing set up when no backend is ready', () => {
     expect(nothingSetUp(deriveStatus(EMPTY_HEALTH))).toBe(true);
     expect(nothingSetUp(deriveStatus({}))).toBe(true);
+  });
+
+  it('shows a backend the door cannot vouch for as unverified, not ready', () => {
+    const s = deriveStatus({
+      backend: 'chatgpt',
+      ready: true,
+      backends: {
+        chatgpt: { kind: 'rest', state: 'ready', ready: true, key_present: true, hint: 'ok' },
+        nous: {
+          kind: 'rest',
+          state: 'unverified',
+          ready: true,
+          key_present: true,
+          hint: 'Not verified: nothing has checked Nous Portal yet.',
+        },
+      },
+    });
+    const nous = s.backends.find((b) => b.id === 'nous');
+    expect(nous?.state).toBe('unverified');
+    expect(nous && STATE_LABELS[nous.state]).toBe('Unverified');
+    expect(nous?.hint).toMatch(/Not verified/);
+  });
+
+  it('shows a backend whose credential was refused as unusable', () => {
+    const s = deriveStatus({
+      backend: 'chatgpt',
+      ready: true,
+      backends: {
+        chatgpt: { kind: 'rest', state: 'ready', ready: true, key_present: true, hint: 'ok' },
+        openai: {
+          kind: 'rest',
+          state: 'unusable',
+          ready: true,
+          key_present: true,
+          hint: 'OpenAI cannot serve: the provider refused its credential (HTTP 401).',
+        },
+      },
+    });
+    const openai = s.backends.find((b) => b.id === 'openai');
+    expect(openai?.state).toBe('unusable');
+    expect(openai && STATE_LABELS[openai.state]).toBe('Unusable');
+  });
+
+  it('never counts an unverified active backend as servable', () => {
+    const s = deriveStatus({
+      backend: 'chatgpt',
+      ready: false,
+      backends: {
+        chatgpt: { kind: 'rest', state: 'unverified', ready: true, key_present: true, hint: 'x' },
+      },
+    });
+    expect(servable(s)).toHaveLength(0);
   });
 });
 

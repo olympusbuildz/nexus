@@ -6,10 +6,11 @@ It is not written to the log.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import ssl
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -18,7 +19,7 @@ from typing import Any
 import httpx
 
 from nexus.backends.base import ChatUpstream
-from nexus.config import private_mode, upstream_timeout
+from nexus.config import private_mode, upstream_connect_timeout, upstream_timeout
 from nexus.errors import GatewayError
 from nexus.keys import key_source, load_key
 from nexus.redact import redact, redact_bytes
@@ -71,6 +72,11 @@ def credential_rejection(label: str, status: int, body: bytes) -> dict[str, obje
     }
 
 
+def http_timeout(read: float) -> httpx.Timeout:
+    """``read`` bounds every phase; connecting gets the shorter connect budget."""
+    return httpx.Timeout(read, connect=min(read, upstream_connect_timeout()))
+
+
 def ssl_failure() -> GatewayError:
     """A TLS failure talking to the provider: a clean 502, not a raw 500."""
     return GatewayError(502, "upstream SSL error", "upstream_ssl_error", "upstream_ssl_error")
@@ -80,6 +86,29 @@ def sse_error(exc: GatewayError) -> bytes:
     """One OpenAI-style SSE error event, for a failure after the 200 was sent."""
     body = {"error": {"message": exc.message, "type": exc.err_type, "code": exc.code}}
     return b"data: " + json.dumps(body).encode() + b"\n\n"
+
+
+async def release(*steps: Callable[[], Awaitable[Any]]) -> None:
+    """Run every cleanup step, even while the caller is being cancelled.
+
+    A cancelled task raises again at its next await, and a socket that is already
+    gone raises on close. Neither may leave a client or a connection open, and
+    neither may replace the error the caller is about to see. Each step runs in its
+    own task and is shielded, so a cancellation that lands mid-cleanup does not
+    abandon the rest of it. The cancellation is not re-raised here: the caller is
+    already unwinding, and its own ``raise`` carries the real error out.
+    """
+    for step in steps:
+        task = asyncio.ensure_future(step())
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:  # noqa: BLE001 - cleanup must not mask the real error
+                break
+        if task.done() and not task.cancelled():
+            task.exception()  # mark retrieved; the caller's error is the one that matters
 
 
 class Upstream:
@@ -157,7 +186,7 @@ class Upstream:
 
     def client(self, timeout: float | None = None) -> httpx.AsyncClient:
         return httpx.AsyncClient(
-            timeout=httpx.Timeout(upstream_timeout() if timeout is None else timeout),
+            timeout=http_timeout(upstream_timeout() if timeout is None else timeout),
             transport=self._transport,
             trust_env=False,
             follow_redirects=False,
@@ -195,27 +224,32 @@ class Upstream:
             opener = client.stream("POST", url, headers=self._headers(key), json=payload)
             response = await opener.__aenter__()
         except httpx.TimeoutException:
-            await client.aclose()
+            await release(client.aclose)
             raise self._timeout() from None
         except ssl.SSLError:
-            await client.aclose()
+            await release(client.aclose)
             raise self._unreachable(ssl_error=True) from None
         except httpx.HTTPError:
-            await client.aclose()
+            await release(client.aclose)
             raise self._unreachable() from None
         except BaseException:
-            await client.aclose()
+            # Cancelled before the headers arrived: the client still holds the
+            # socket, so close it before the cancellation goes out.
+            await release(client.aclose)
             raise
 
         async def _close() -> None:
-            await opener.__aexit__(None, None, None)
-            await client.aclose()
+            await release(lambda: opener.__aexit__(None, None, None), client.aclose)
 
         _note_usage(self.backend_id, response.headers)
 
         if response.is_redirect or response.status_code >= 400:
-            raw = await response.aread()
-            await _close()
+            try:
+                raw = await response.aread()
+            except (httpx.HTTPError, ssl.SSLError) as exc:
+                raise self._unreachable(ssl_error=isinstance(exc, ssl.SSLError)) from None
+            finally:
+                await _close()
             raise self._error_result(
                 response.status_code,
                 raw,
@@ -226,8 +260,12 @@ class Upstream:
 
         media = response.headers.get("content-type", "")
         if "text/event-stream" not in media.lower():
-            raw = await response.aread()
-            await _close()
+            try:
+                raw = await response.aread()
+            except (httpx.HTTPError, ssl.SSLError) as exc:
+                raise self._unreachable(ssl_error=isinstance(exc, ssl.SSLError)) from None
+            finally:
+                await _close()
             if response.status_code < 400 and _is_json(raw):
                 return ChatUpstream(
                     status_code=response.status_code,
@@ -248,6 +286,14 @@ class Upstream:
             except ssl.SSLError:
                 logger.warning("upstream SSL error mid-stream backend=%s", self.backend_id)
                 yield sse_error(ssl_failure())
+            except httpx.TimeoutException:
+                logger.warning("upstream stream timed out backend=%s", self.backend_id)
+                yield sse_error(self._timeout())
+            except httpx.HTTPError as exc:
+                logger.warning(
+                    "upstream stream dropped backend=%s (%s)", self.backend_id, type(exc).__name__
+                )
+                yield sse_error(self._unreachable())
             finally:
                 await _close()
 

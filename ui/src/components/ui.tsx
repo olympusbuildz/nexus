@@ -9,6 +9,8 @@ const PILL: Record<BackendState, string> = {
   cli_missing: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
   not_logged_in: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
   out_of_quota: 'bg-red-500/15 text-red-300 border-red-500/30',
+  unverified: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+  unusable: 'bg-red-500/15 text-red-300 border-red-500/30',
 };
 
 export function StatePill({ state }: { state: BackendState }) {

@@ -1255,10 +1255,26 @@ function renderModels(cellEl, name, info) {
   cellEl.appendChild(catalog);
 }
 
+// Words for the states the door reports beyond ready. A backend the door cannot
+// vouch for is never shown as Ready, whatever its raw `ready` flag says.
+const STATE_WORDS = {
+  not_configured: "Needs key",
+  cli_missing: "CLI missing",
+  not_logged_in: "Needs sign-in",
+  out_of_quota: "Out of quota",
+  unverified: "Unverified",
+  unusable: "Unusable"
+};
+
+function stateWord(info) {
+  return (info && STATE_WORDS[info.state]) || "Not ready";
+}
+
 function renderBackends(names, v) {
   const h = state.health;
   const ready = function (name) {
     const info = h.backends[name];
+    if (!info || (info.state && info.state !== "ready")) return false;
     return name === h.backend ? !!info.ready && v.level === "ok" : !!info.ready;
   };
   const body = document.getElementById("backends");
@@ -1289,7 +1305,8 @@ function renderBackends(names, v) {
     row.className = name === h.backend ? "is-active" : "is-idle";
     if (ready(name)) row.className += " is-ready";
     cell(row, labelOf(name), "Backend");
-    const word = name === h.backend && !ready(name) && info.ready ? v.word : "Not ready";
+    const word =
+      name === h.backend && !ready(name) && info.ready ? v.word : stateWord(info);
     const statusCell = cell(row, ready(name) ? "Ready" : word, "Ready");
     statusCell.className = ready(name) ? "ok" : "warn";
     const models = document.createElement("td");

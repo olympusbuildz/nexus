@@ -23,8 +23,10 @@ from nexus.errors import (
     quota_text,
 )
 from nexus.failover import (
+    SKIP_TOOLS,
     FailoverBackend,
     FailoverState,
+    _cannot_serve,
     chain_warnings,
     effective_chain,
     fallback_config,
@@ -734,6 +736,30 @@ def _chain(monkeypatch: pytest.MonkeyPatch, chain: str, backend: str = "nous") -
     monkeypatch.setenv("OS3_BRIDGE_FALLBACK", chain)
 
 
+def test_grok_assignment_probe_is_not_treated_as_unservable_cli_tools() -> None:
+    probe = {
+        "messages": [
+            {"role": "system", "content": '<node id="n1" default="true"></node>'},
+            {"role": "user", "content": "ex"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "hi"},
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": {"name": "computer_use", "parameters": {"type": "object"}},
+            }
+        ],
+    }
+    assert _cannot_serve("grok-build", tools=True, images=False, payload=probe) is None
+    cipher = {
+        "messages": [{"role": "user", "content": "open settings"}],
+        "tools": TOOLS + [{"type": "function", "function": {"name": "computer_use"}}],
+    }
+    assert _cannot_serve("grok-build", tools=True, images=False, payload=cipher) is None
+    assert _cannot_serve("codex", tools=True, images=False, payload=cipher) == SKIP_TOOLS
+
+
 def test_a_tools_request_is_not_sent_to_a_cli_in_the_chain(
     rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -746,6 +772,26 @@ def test_a_tools_request_is_not_sent_to_a_cli_in_the_chain(
             "/v1/chat/completions",
             headers=r.headers,
             json={"messages": [{"role": "user", "content": "x"}], "tools": TOOLS},
+        )
+    assert "from openrouter" in response.text
+    assert r.calls == {"codex": 0, "claude-code": 0, "nous": 1, "openrouter": 1}
+
+
+def test_a_functions_request_is_not_sent_to_a_cli_in_the_chain(
+    rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _chain(monkeypatch, "nous,claude-code,openrouter")
+    r = rig(nous=Fake("nous", fail=_upstream_error("nous", 429, "insufficient_quota")))
+    app = create_app(backend=r.fakes["nous"])
+    app.state.backend_factory = r.fakes.__getitem__
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers=r.headers,
+            json={
+                "messages": [{"role": "user", "content": "x"}],
+                "functions": [{"name": "t", "parameters": {"type": "object"}}],
+            },
         )
     assert "from openrouter" in response.text
     assert r.calls == {"codex": 0, "claude-code": 0, "nous": 1, "openrouter": 1}
@@ -874,18 +920,3 @@ def test_doctor_sh_prints_the_chain_and_the_warning(
     ).stdout
     assert "fallback chain: codex -> openrouter" in out
     assert "WARNING: The chain moves from a subscription backend (codex)" in out
-
-
-def test_a_cli_primary_hands_a_tools_request_to_the_chain(rig) -> None:
-    # The CLI would answer 400 tools_not_supported; the next capable backend serves it.
-    r = rig()
-    response = r.chat(tools=TOOLS)
-    assert response.status_code == 200
-    assert "from nous" in response.text
-    assert r.calls == {"codex": 0, "claude-code": 0, "nous": 1, "openrouter": 0}
-
-
-def test_a_cli_primary_still_serves_plain_chat(rig) -> None:
-    r = rig()
-    assert "from codex" in r.chat().text
-    assert r.calls["codex"] == 1

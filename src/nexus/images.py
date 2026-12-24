@@ -128,6 +128,8 @@ def images_backend(active: str, model: str | None = None) -> str:
             "api_error",
             "images_disabled",
         )
+    if model == "grok-imagine-subscription" or forced == "grok-build":
+        return "grok-build"
     wants_nous = forced == "nous" or (
         not forced and model is not None and "/" in model and nous_images_enabled()
     )
@@ -144,7 +146,7 @@ def images_backend(active: str, model: str | None = None) -> str:
     if forced not in {"", "chatgpt"}:
         raise GatewayError(
             503,
-            f"{IMAGES_BACKEND_ENV} must be chatgpt, nous or off.",
+            f"{IMAGES_BACKEND_ENV} must be chatgpt, grok-build, nous or off.",
             "api_error",
             "images_backend_unknown",
         )
@@ -166,6 +168,22 @@ def image_model_rows(now: int | None = None) -> list[dict[str, Any]]:
     """Rows /v1/models adds so a client's image-model check finds an id."""
     stamp = int(now if now is not None else time.time())
     rows = []
+    from nexus.backends.cli_exec import resolve_binary
+
+    # Honor NEXUS_GROK_BIN. A missing override must not fall through to the
+    # developer machine's grok, or tests advertise a model the fixture hid.
+    grok_ready = resolve_binary("NEXUS_GROK_BIN", "grok")
+    images_off = (environ_get(IMAGES_BACKEND_ENV) or "").strip().lower() in {"off", "none", "0"}
+    if grok_ready and not images_off:
+        rows.append(
+            {
+                "id": "grok-imagine-subscription",
+                "object": "model",
+                "created": stamp,
+                "owned_by": "grok-build",
+                "kind": "image",
+            }
+        )
     if chatgpt_ready() and (environ_get(IMAGES_BACKEND_ENV) or "").strip().lower() in {
         "",
         "chatgpt",
@@ -224,8 +242,13 @@ class _Fallback(Exception):
     pass
 
 
+def _elapsed_ms(started: float) -> int:
+    return max(0, int((time.perf_counter() - started) * 1000))
+
+
 async def _chatgpt_images(req: dict[str, Any], transport: Any) -> list[dict[str, Any]]:
     from nexus.backends.chatgpt import _http_error, _note_usage, chatgpt_base
+    from nexus.request_trace import note_image_attempt, note_image_outcome
 
     body: dict[str, Any] = {
         "prompt": req["prompt"],
@@ -242,6 +265,9 @@ async def _chatgpt_images(req: dict[str, Any], transport: Any) -> list[dict[str,
     turn = str(uuid.uuid4())
     for attempt in (0, 1):
         creds = await chatgpt_auth.access(force_refresh=attempt == 1)
+        # One trace attempt per upstream POST, so a 401 retry shows as two.
+        note = note_image_attempt("chatgpt", body["model"])
+        started = time.perf_counter()
         try:
             async with httpx.AsyncClient(timeout=upstream_timeout(), transport=transport) as c:
                 response = await c.post(
@@ -250,25 +276,31 @@ async def _chatgpt_images(req: dict[str, Any], transport: Any) -> list[dict[str,
                     json=body,
                 )
         except httpx.TimeoutException:
+            note_image_outcome(note, status=504, outcome="failed", latency_ms=_elapsed_ms(started))
             raise GatewayError(
                 504, "ChatGPT image request timed out", "upstream_error", "chatgpt_timeout"
             ) from None
         except httpx.HTTPError:
+            note_image_outcome(note, status=502, outcome="failed", latency_ms=_elapsed_ms(started))
             raise GatewayError(
                 502, "ChatGPT unreachable", "upstream_error", "chatgpt_unreachable"
             ) from None
+        elapsed = _elapsed_ms(started)
         _note_usage(response.headers)
         if response.status_code == 401 and attempt == 0:
+            note_image_outcome(note, status=401, latency_ms=elapsed)
             continue
         if response.status_code >= 300:
             text = redact(response.text, [creds.access_token, creds.account_id])
+            note_image_outcome(note, status=response.status_code, latency_ms=elapsed)
             if _unsupported(response.status_code, text):
                 raise _Fallback()
             raise _http_error(response, response.content, creds)
         try:
-            data = response.json().get("data") or []
-        except ValueError:
-            data = []
+            payload = response.json()
+            data = payload.get("data") or []
+        except (ValueError, AttributeError):
+            payload, data = {}, []
         rows = [
             {
                 "b64_json": d["b64_json"],
@@ -277,6 +309,13 @@ async def _chatgpt_images(req: dict[str, Any], transport: Any) -> list[dict[str,
             for d in data
             if isinstance(d, dict) and isinstance(d.get("b64_json"), str)
         ]
+        note_image_outcome(
+            note,
+            status=response.status_code,
+            response_model=payload.get("model") if isinstance(payload, dict) else None,
+            outcome="response" if rows else "error_response",
+            latency_ms=elapsed,
+        )
         if not rows:
             raise GatewayError(
                 502, "ChatGPT returned no image", "upstream_error", "chatgpt_no_image"
@@ -290,6 +329,7 @@ async def _chatgpt_responses(req: dict[str, Any], transport: Any) -> list[dict[s
     from nexus.backends.chatgpt import _failed, _http_error, _note_usage, chatgpt_base
     from nexus.backends.chatgpt import _headers as stream_headers
     from nexus.config import model_for
+    from nexus.request_trace import note_image_attempt, note_image_outcome
 
     tool: dict[str, Any] = {
         "type": "image_generation",
@@ -318,6 +358,10 @@ async def _chatgpt_responses(req: dict[str, Any], transport: Any) -> list[dict[s
         }
         creds = await chatgpt_auth.access()
         image: dict[str, Any] | None = None
+        reported: str | None = None
+        status = 200
+        note = note_image_attempt("chatgpt", model)
+        started = time.perf_counter()
         try:
             async with httpx.AsyncClient(timeout=upstream_timeout(), transport=transport) as c:
                 async with c.stream(
@@ -327,7 +371,13 @@ async def _chatgpt_responses(req: dict[str, Any], transport: Any) -> list[dict[s
                     json=body,
                 ) as r:
                     _note_usage(r.headers)
+                    status = r.status_code
                     if r.status_code >= 300:
+                        note_image_outcome(
+                            note,
+                            status=r.status_code,
+                            latency_ms=_elapsed_ms(started),
+                        )
                         raise _http_error(r, await r.aread(), creds)
                     async for line in r.aiter_lines():
                         if not line.startswith("data:"):
@@ -338,20 +388,39 @@ async def _chatgpt_responses(req: dict[str, Any], transport: Any) -> list[dict[s
                             continue
                         kind = event.get("type")
                         if kind in {"response.failed", "error"}:
+                            note_image_outcome(
+                                note,
+                                status=r.status_code,
+                                outcome="stream_failed",
+                                latency_ms=_elapsed_ms(started),
+                            )
                             raise _failed(event)
+                        if kind == "response.completed":
+                            response = event.get("response") or {}
+                            if isinstance(response, dict):
+                                reported = response.get("model") or reported
                         item = event.get("item") or {}
                         if item.get("type") == "image_generation_call" and item.get("result"):
                             image = {"b64_json": item["result"]}
                             if item.get("revised_prompt"):
                                 image["revised_prompt"] = item["revised_prompt"]
         except httpx.TimeoutException:
+            note_image_outcome(note, status=504, outcome="failed", latency_ms=_elapsed_ms(started))
             raise GatewayError(
                 504, "ChatGPT image request timed out", "upstream_error", "chatgpt_timeout"
             ) from None
         except httpx.HTTPError:
+            note_image_outcome(note, status=502, outcome="failed", latency_ms=_elapsed_ms(started))
             raise GatewayError(
                 502, "ChatGPT unreachable", "upstream_error", "chatgpt_unreachable"
             ) from None
+        note_image_outcome(
+            note,
+            status=status,
+            response_model=reported,
+            outcome="response" if image is not None else "error_response",
+            latency_ms=_elapsed_ms(started),
+        )
         if image is None:
             raise GatewayError(
                 502, "ChatGPT returned no image", "upstream_error", "chatgpt_no_image"
@@ -388,6 +457,7 @@ def _nous_extract(body: dict[str, Any]) -> str | None:
 async def _nous_images(req: dict[str, Any], transport: Any) -> list[dict[str, Any]]:
     from nexus.backends.nous import load_nous_key
     from nexus.config import nous_base
+    from nexus.request_trace import note_image_attempt, note_image_outcome
     from nexus.usage import store
 
     cap = nous_daily_cap()
@@ -410,6 +480,8 @@ async def _nous_images(req: dict[str, Any], transport: Any) -> list[dict[str, An
             "modalities": ["image", "text"],
             "messages": [{"role": "user", "content": req["prompt"]}],
         }
+        note = note_image_attempt("nous", body["model"])
+        started = time.perf_counter()
         try:
             async with httpx.AsyncClient(timeout=upstream_timeout(), transport=transport) as c:
                 r = await c.post(
@@ -418,14 +490,18 @@ async def _nous_images(req: dict[str, Any], transport: Any) -> list[dict[str, An
                     headers={"Authorization": f"Bearer {key}"},
                 )
         except httpx.HTTPError:
+            note_image_outcome(note, status=502, outcome="failed", latency_ms=_elapsed_ms(started))
             raise GatewayError(
                 502, "Nous unreachable", "upstream_error", "nous_unreachable"
             ) from None
+        elapsed = _elapsed_ms(started)
         if r.status_code == 429:
+            note_image_outcome(note, status=429, latency_ms=elapsed)
             raise GatewayError(
                 429, "Nous rate or usage limit reached.", "rate_limit_error", "nous_quota"
             )
         if r.status_code >= 300:
+            note_image_outcome(note, status=r.status_code, latency_ms=elapsed)
             raise GatewayError(
                 502,
                 f"Nous image request failed (HTTP {r.status_code})",
@@ -434,9 +510,17 @@ async def _nous_images(req: dict[str, Any], transport: Any) -> list[dict[str, An
                 extra={"upstream_body": redact(r.text, [key])[:2000]},
             )
         try:
-            image = _nous_extract(r.json())
-        except ValueError:
-            image = None
+            payload = r.json()
+            image = _nous_extract(payload)
+        except (ValueError, AttributeError):
+            payload, image = {}, None
+        note_image_outcome(
+            note,
+            status=r.status_code,
+            response_model=payload.get("model") if isinstance(payload, dict) else None,
+            outcome="response" if image is not None else "error_response",
+            latency_ms=elapsed,
+        )
         if image is None:
             raise GatewayError(502, "Nous returned no image", "upstream_error", "nous_no_image")
         rows.append({"b64_json": image})
@@ -473,9 +557,17 @@ async def generate(
     """
     if (environ_get("NEXUS_IMAGES_FORCE_RESPONSES") or "").strip().lower() in _ON:
         force_route = "responses"
+    from nexus.request_trace import note_requested
+
     req = parse_request(raw)
+    # What the caller named, before any route decides which model is sent.
+    note_requested(req["model"])
     backend = images_backend(active, req["model"])
-    if backend == "nous":
+    if backend == "grok-build":
+        from nexus.grok_images import generate_one
+
+        rows, route = await generate_one(req), "grok-build-acp"
+    elif backend == "nous":
         rows, route = await _nous_images(req, transport), "nous-chat"
     else:
         try:

@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Grok Build with Rabbit OS3
+
+- `grok-build`: client tool calls are returned as OpenAI `tool_calls` (via `grok --json-schema`), streamed or not, including parallel calls and tool-result history. Nexus never runs the tools itself.
+- `grok-build`: inline image data URLs are passed to `grok` as image blocks. Remote image URLs are still refused.
+- `grok-build`: `response_format` `json_schema` and `json_object` are forwarded, `stop` sequences cut the reply, `reasoning_effort` is passed through, and a stream with `stream_options.include_usage` ends with a usage chunk.
+- Images: `/v1/images/generations` can make images with the Grok Build subscription (`grok-imagine-subscription`) and hand a saved PNG to OS3 as a file.
+- Dashboard: the Models page can pin the chat model a client gets and shows a request trace with the model each request asked for, the model that answered, and the image route.
+- `/health`: readiness comes from evidence of the last check or request, not from a key file being present, and `/health` polls no longer start a subscription CLI each time.
+- Failover: a skipped fallback is reported with its real reason under `fallback.skipped_reasons`.
+- Upstream HTTP clients are closed when a request is cancelled or cut short.
+
 ### Key files stay in one folder on legacy installs
 
 - A machine with only the legacy key folder (`GrokBot/os3-setup/` or `~/.config/os3-bridge/`) and no Nexus folder keeps every key file there, including keys `setup` or the dashboard save later, and its Rabbit Chrome profile beside them. Before, a new key created the Nexus folder and split the keys across two.
@@ -25,7 +36,9 @@
 
 ### Fixed
 
-- `chatgpt`: when opening the upstream request fails with a transient TLS or connection error (an SSL error, a connect error or timeout, or a read or write error), Nexus waits 0.3 to 0.5 seconds and tries once more before any byte reaches the client. An HTTP status from the upstream is an answer and is never retried. If the retry also fails, the client gets the same error as before: 502 `upstream_ssl_error`, or the existing timeout or unreachable error.
+- `chatgpt`: when opening the upstream request fails with a transient TLS or connection error (an SSL error, a connect error or timeout, or a read or write error), Nexus retries before any byte reaches the client, up to 4 times (`NEXUS_CHATGPT_OPEN_RETRIES`, 0 to 8) with a doubling, jittered pause of about 0.5, 1, 2 and 4 seconds. Two quick retries were not enough for a blip seen live, and the 502 left the caller stuck. An HTTP status from the upstream is an answer and is never retried. If every retry fails, the client gets the same error as before: 502 `upstream_ssl_error`, or the existing timeout or unreachable error.
+- Upstream connections get their own connect budget, `NEXUS_UPSTREAM_CONNECT_TIMEOUT` (default 10 seconds, never more than `NEXUS_UPSTREAM_TIMEOUT`), so a dead route fails in seconds instead of after the 120-second read budget on every attempt.
+- A stream from a REST backend that drops or times out after the 200 now ends with an OpenAI-style error event and `data: [DONE]`, as `chatgpt` already did, instead of the connection being cut. A `chatgpt` stream that times out mid-response reports `chatgpt_timeout`.
 
 ### Docs
 

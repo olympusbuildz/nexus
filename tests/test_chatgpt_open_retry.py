@@ -1,4 +1,4 @@
-"""ChatGPT backend: up to two retries when opening the upstream dies in TLS, no network."""
+"""ChatGPT backend: backed-off retries when opening the upstream dies in TLS, no network."""
 
 from __future__ import annotations
 
@@ -17,11 +17,12 @@ from tests.test_chatgpt import _sse, _text_events, auth_file  # noqa: F401
 from tests.transport import HandlerTransport, sent_to
 
 BAD_MAC = "[SSL: SSLV3_ALERT_BAD_RECORD_MAC] ssl/tls alert bad record mac"
+_REAL_BACKOFF = chatgpt_backend._open_backoff
 
 
 @pytest.fixture(autouse=True)
 def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(chatgpt_backend, "_OPEN_RETRY_BACKOFF_S", ((0.0, 0.0), (0.0, 0.0)))
+    monkeypatch.setattr(chatgpt_backend, "_open_backoff", lambda retry: 0.0)
 
 
 def _ok(request: httpx.Request) -> httpx.Response:
@@ -80,7 +81,7 @@ def test_first_ssl_error_then_success_gives_a_normal_reply(
         assert '"error"' not in response.text
     else:
         assert response.json()["choices"][0]["message"]["content"] == "hello there"
-    assert "retry 1 of 2" in caplog.text
+    assert "retry 1 of 4" in caplog.text
     assert "retry recovered" in caplog.text
 
 
@@ -111,25 +112,25 @@ def test_all_attempts_failing_is_the_same_502_as_before(
     auth_header: dict[str, str],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    client, transport = _door(_flaky(5))
+    client, transport = _door(_flaky(10))
     response = _chat(client, auth_header, stream=stream)
     assert response.status_code == 502
     error = response.json()["error"]
     assert error["code"] == "upstream_ssl_error"
     assert error["message"] == "upstream SSL error"
-    assert len(sent_to(transport, "/responses")) == 3
-    assert "did not recover after 2 retries" in caplog.text
+    assert len(sent_to(transport, "/responses")) == 5
+    assert "did not recover after 4 retries" in caplog.text
 
 
 def test_all_attempts_failing_keeps_the_unreachable_shape(
     auth_file: Path,  # noqa: F811
     auth_header: dict[str, str],
 ) -> None:
-    client, transport = _door(_flaky(5, lambda: httpx.ConnectError("refused")))
+    client, transport = _door(_flaky(10, lambda: httpx.ConnectError("refused")))
     response = _chat(client, auth_header, stream=False)
     assert response.status_code == 502
     assert response.json()["error"]["code"] == "chatgpt_unreachable"
-    assert len(sent_to(transport, "/responses")) == 3
+    assert len(sent_to(transport, "/responses")) == 5
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
@@ -153,28 +154,67 @@ def test_second_failure_is_retried_again_and_recovers(
     response = _chat(client, auth_header, stream=stream)
     assert response.status_code == 200
     assert len(sent_to(transport, "/responses")) == 3
-    assert "retry 2 of 2" in caplog.text
+    assert "retry 2 of 4" in caplog.text
     assert "recovered after 2 retries" in caplog.text
 
 
-def test_second_retry_waits_longer_than_the_first(
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+def test_a_blip_that_outlasts_two_retries_still_recovers(
+    stream: bool,
+    auth_file: Path,  # noqa: F811
+    auth_header: dict[str, str],
+) -> None:
+    # Seen live 2026-10-25: SSLError, ReadError, ReadError inside 2s was a 502 that
+    # stalled the caller; the next request a second later went through.
+    reset = lambda: httpx.ReadError("connection reset by peer")  # noqa: E731
+    errors = iter([_ssl_error, reset, reset])
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        error = next(errors, None)
+        if error is not None:
+            raise error()
+        return _ok(request)
+
+    client, transport = _door(handle)
+    response = _chat(client, auth_header, stream=stream)
+    assert response.status_code == 200
+    assert len(sent_to(transport, "/responses")) == 4
+
+
+def test_retry_pauses_double_with_jitter(
     monkeypatch: pytest.MonkeyPatch,
     auth_file: Path,  # noqa: F811
     auth_header: dict[str, str],
 ) -> None:
-    monkeypatch.setattr(chatgpt_backend, "_OPEN_RETRY_BACKOFF_S", ((0.3, 0.5), (1.0, 1.5)))
+    monkeypatch.setattr(chatgpt_backend, "_open_backoff", _REAL_BACKOFF)
     pauses: list[float] = []
 
     async def fake_sleep(seconds: float) -> None:
         pauses.append(seconds)
 
     monkeypatch.setattr(chatgpt_backend.asyncio, "sleep", fake_sleep)
-    client, transport = _door(_flaky(5))
+    client, transport = _door(_flaky(10))
     response = _chat(client, auth_header, stream=False)
     assert response.status_code == 502
-    assert len(pauses) == 2
-    assert 0.3 <= pauses[0] <= 0.5
-    assert 1.0 <= pauses[1] <= 1.5
+    assert len(pauses) == 4
+    for pause, low in zip(pauses, (0.5, 1.0, 2.0, 4.0), strict=True):
+        assert low <= pause <= low * 1.5
+    assert sum(pauses) <= 11.25
+
+
+@pytest.mark.parametrize(("raw", "retries"), [("0", 0), ("2", 2), ("99", 8), ("x", 4)])
+def test_retry_count_follows_the_env(
+    raw: str,
+    retries: int,
+    monkeypatch: pytest.MonkeyPatch,
+    auth_file: Path,  # noqa: F811
+    auth_header: dict[str, str],
+) -> None:
+    monkeypatch.setenv("NEXUS_CHATGPT_OPEN_RETRIES", raw)
+    client, transport = _door(_flaky(20))
+    response = _chat(client, auth_header, stream=False)
+    assert response.status_code == 502
+    assert len(sent_to(transport, "/responses")) == retries + 1
 
 
 @pytest.mark.parametrize("status", [400, 403, 429, 500, 502, 503])

@@ -103,7 +103,13 @@ def test_gitignore_and_docs_do_not_embed_keys() -> None:
         text = (ROOT / relative).read_text(encoding="utf-8")
         for marker in banned:
             assert marker not in text
-    allowed_subprocess = {"cli_exec.py", "service.py", "rabbit_watchdog.py", "rabbit_cdp.py"}
+    allowed_subprocess = {
+        "cli_exec.py",
+        "service.py",
+        "rabbit_watchdog.py",
+        "rabbit_cdp.py",
+        "grok_images.py",
+    }
     may_read_login_files = {"nous_token.py", "chatgpt_auth.py"}
     for path in (ROOT / "src" / "nexus").rglob("*.py"):
         text = path.read_text(encoding="utf-8")

@@ -388,10 +388,12 @@ def test_usage_limit_is_a_quota_failure(auth_file: Path, auth_header: dict[str, 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
 def test_tls_error_is_a_clean_upstream_error(
-    stream: bool, auth_file: Path, auth_header: dict[str, str]
+    stream: bool, auth_file: Path, auth_header: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Seen live: ssl.SSLError [SSL: SSLV3_ALERT_BAD_RECORD_MAC] escaped httpx and the door
-    # answered a bare HTTP 500.
+    # answered a bare HTTP 500. Retries are covered in test_chatgpt_open_retry.py.
+    monkeypatch.setenv("NEXUS_CHATGPT_OPEN_RETRIES", "0")
+
     def handle(request: httpx.Request) -> httpx.Response:
         raise ssl.SSLError(1, "[SSL: SSLV3_ALERT_BAD_RECORD_MAC] ssl/tls alert bad record mac")
 

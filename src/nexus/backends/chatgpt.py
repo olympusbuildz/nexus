@@ -26,7 +26,7 @@ import httpx
 
 from nexus import chatgpt_auth
 from nexus.backends.base import ChatUpstream
-from nexus.backends.upstream import sse_error, ssl_failure
+from nexus.backends.upstream import http_timeout, release, sse_error, ssl_failure
 from nexus.chatgpt_responses import (
     ChatSseFromResponses,
     ResponsesFailed,
@@ -35,7 +35,13 @@ from nexus.chatgpt_responses import (
     failure_detail,
     parse_sse,
 )
-from nexus.config import environ_get, health_timeout, model_for, upstream_timeout
+from nexus.config import (
+    chatgpt_open_retries,
+    environ_get,
+    health_timeout,
+    model_for,
+    upstream_timeout,
+)
 from nexus.errors import GatewayError
 from nexus.models_meta import NO_UPSTREAM, unverified
 from nexus.redact import redact
@@ -49,9 +55,11 @@ CATALOG = ("gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol")
 _MODELS_TTL = 300.0
 _models_cache: dict[str, tuple[float, list[str]]] = {}
 # Seen live: ~3% of opens die in the TLS handshake with nothing sent back, and a blip
-# can last about a second, so one quick retry is not always enough. Up to two retries,
-# the second after a longer pause; an HTTP status is an answer, never retried here.
-_OPEN_RETRY_BACKOFF_S: tuple[tuple[float, float], ...] = ((0.3, 0.5), (1.0, 1.5))
+# can outlast two quick retries (SSLError, ReadError, ReadError inside 2s, while the next
+# request a second later went through). So the pause doubles: about 0.5, 1, 2, 4s.
+# An HTTP status is an answer, never retried here.
+_OPEN_RETRY_BASE_S = 0.5
+_OPEN_RETRY_CAP_S = 8.0
 _TRANSIENT_OPEN_ERRORS = (
     ssl.SSLError,
     httpx.ConnectError,
@@ -59,6 +67,12 @@ _TRANSIENT_OPEN_ERRORS = (
     httpx.ReadError,
     httpx.WriteError,
 )
+
+
+def _open_backoff(retry: int) -> float:
+    """Seconds to wait before retry ``retry`` (0-based): doubling, jittered, capped."""
+    pause = min(_OPEN_RETRY_CAP_S, _OPEN_RETRY_BASE_S * 2**retry)
+    return random.uniform(pause, pause * 1.5)
 
 
 def chatgpt_base() -> str:
@@ -92,7 +106,9 @@ class ChatGPTBackend:
         self._transport = transport
 
     def _client(self, timeout: float) -> httpx.AsyncClient:
-        return httpx.AsyncClient(timeout=timeout, transport=self._transport, follow_redirects=False)
+        return httpx.AsyncClient(
+            timeout=http_timeout(timeout), transport=self._transport, follow_redirects=False
+        )
 
     def describe(self) -> dict[str, Any]:
         login, hint = chatgpt_auth.login_status()
@@ -193,17 +209,22 @@ class ChatGPTBackend:
     async def open_chat(self, payload: dict[str, Any], *, stream: bool) -> ChatUpstream:
         model = str(payload.get("model") or model_for(self.id))
         body = chat_to_responses(payload, model=model)
+        from nexus.request_trace import note_sent, observe
+
+        note_sent(body.get("model"))
         response, close = await self._open(body)
+        raw = observe(ChatUpstream(200, "text/event-stream", stream=response.aiter_bytes()))
+        assert raw.stream is not None
         if stream:
             return ChatUpstream(
                 status_code=200,
                 media_type="text/event-stream",
-                stream=_chat_sse(response, close, model),
+                stream=_chat_sse(response, close, model, source=raw.stream),
             )
         try:
             events: list[dict[str, Any]] = []
             buffer = b""
-            async for chunk in response.aiter_bytes():
+            async for chunk in raw.stream:
                 parsed, buffer = parse_sse(buffer + chunk)
                 events.extend(parsed)
             parsed, _ = parse_sse(buffer + b"\n\n")
@@ -227,6 +248,7 @@ class ChatGPTBackend:
         """POST /responses with one forced refresh on 401. Returns (response, close)."""
         url = f"{chatgpt_base()}/responses"
         retries = 0
+        limit = chatgpt_open_retries()
         for attempt in (0, 1):
             creds = await chatgpt_auth.access(force_refresh=attempt == 1)
             while True:
@@ -237,16 +259,17 @@ class ChatGPTBackend:
                     )
                     response = await opener.__aenter__()
                 except (httpx.HTTPError, ssl.SSLError) as exc:
-                    await client.aclose()
+                    await release(client.aclose)
                     transient = isinstance(exc, _TRANSIENT_OPEN_ERRORS)
-                    if transient and retries < len(_OPEN_RETRY_BACKOFF_S):
-                        pause = random.uniform(*_OPEN_RETRY_BACKOFF_S[retries])
+                    if transient and retries < limit:
+                        pause = _open_backoff(retries)
                         retries += 1
                         logger.warning(
-                            "chatgpt open failed (%s); retry %d of %d",
+                            "chatgpt open failed (%s); retry %d of %d in %.1fs",
                             type(exc).__name__,
                             retries,
-                            len(_OPEN_RETRY_BACKOFF_S),
+                            limit,
+                            pause,
                         )
                         await asyncio.sleep(pause)
                         continue
@@ -257,32 +280,47 @@ class ChatGPTBackend:
                             type(exc).__name__,
                         )
                     raise _open_failure(exc) from None
+                except BaseException:
+                    # Cancelled before the headers arrived: the client still holds
+                    # the socket, so close it before the cancellation goes out.
+                    await release(client.aclose)
+                    raise
                 if retries:
                     logger.info("chatgpt open retry recovered after %d retries", retries)
                 break
 
             async def close(opener: Any = opener, client: httpx.AsyncClient = client) -> None:
-                await opener.__aexit__(None, None, None)
-                await client.aclose()
+                await release(lambda: opener.__aexit__(None, None, None), client.aclose)
 
             _note_usage(response.headers)
             if response.status_code == 401 and attempt == 0:
-                await response.aread()
-                await close()
+                try:
+                    await response.aread()
+                except (httpx.HTTPError, ssl.SSLError) as exc:
+                    raise _open_failure(exc) from None
+                finally:
+                    await close()
                 continue
             if response.status_code >= 300:
-                raw = await response.aread()
-                await close()
+                try:
+                    raw = await response.aread()
+                except (httpx.HTTPError, ssl.SSLError) as exc:
+                    raise _open_failure(exc) from None
+                finally:
+                    await close()
                 raise _http_error(response, raw, creds)
             return response, close
         raise AssertionError("unreachable")  # pragma: no cover
 
 
-async def _chat_sse(response: httpx.Response, close: Any, model: str) -> AsyncIterator[bytes]:
+async def _chat_sse(
+    response: httpx.Response, close: Any, model: str, *, source: AsyncIterator[bytes] | None = None
+) -> AsyncIterator[bytes]:
     translator = ChatSseFromResponses(model)
+    chunks = source if source is not None else response.aiter_bytes()
     try:
         try:
-            async for chunk in response.aiter_bytes():
+            async for chunk in chunks:
                 for line in translator.feed(chunk):
                     yield line
             for line in translator.feed(b"\n\n"):
@@ -292,7 +330,11 @@ async def _chat_sse(response: httpx.Response, close: Any, model: str) -> AsyncIt
         except ssl.SSLError:
             logger.warning("upstream SSL error mid-stream backend=chatgpt")
             yield sse_error(ssl_failure())
-        except httpx.HTTPError:
+        except httpx.TimeoutException:
+            logger.warning("chatgpt stream timed out mid-response")
+            yield sse_error(_timeout())
+        except httpx.HTTPError as exc:
+            logger.warning("chatgpt stream dropped mid-response (%s)", type(exc).__name__)
             yield sse_error(_unreachable())
         else:
             if not translator.done:

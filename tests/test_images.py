@@ -176,6 +176,8 @@ def test_no_login_no_image_model(
 ) -> None:
     from nexus.images import image_model_rows
 
+    # conftest points NEXUS_GROK_BIN at a missing file, and a set override never
+    # falls through to PATH, so no grok CLI is advertised here.
     assert image_model_rows() == []
     client, _ = _client(_images_ok)
     r = client.post("/v1/images/generations", json=BODY, headers=auth_header)

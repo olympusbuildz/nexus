@@ -96,7 +96,9 @@ class _Checked:
 
 async def open_chat_repaired(backend: Backend, payload: dict[str, Any]) -> ChatUpstream:
     """backend.open_chat, with tool calls in the answer checked and repaired."""
-    upstream = await backend.open_chat(payload, stream=bool(payload.get("stream")))
+    from nexus.request_trace import traced_open
+
+    upstream = await traced_open(backend, payload, stream=bool(payload.get("stream")))
     try:
         ctx = _context(payload)
     except Exception:
@@ -587,7 +589,9 @@ def _reasker(backend: Backend, payload: dict[str, Any], ctx: _Ctx) -> Reask:
     async def reask(calls: list[dict[str, Any]], problems: list[str]) -> dict[str, Any] | None:
         try:
             retry = _reask_payload(payload, ctx, calls, problems)
-            upstream = await backend.open_chat(retry, stream=False)
+            from nexus.request_trace import traced_open
+
+            upstream = await traced_open(backend, retry, stream=False)
             if upstream.status_code >= 400 or upstream.body is None:
                 return None
             message = json.loads(upstream.body)["choices"][0]["message"]

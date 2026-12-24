@@ -51,7 +51,10 @@ def keys_payload() -> dict[str, dict[str, Any]]:
 
 
 def config_payload() -> dict[str, Any]:
+    from nexus.model_control import enabled
+
     return {
+        "control_client_model": enabled(),
         "ok": True,
         "backend": active_backend_id(),
         "backend_source": backend_source(),

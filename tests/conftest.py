@@ -81,6 +81,7 @@ def isolate_env(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.setenv("OS3_BRIDGE_MODEL_FILE", str(tmp_path / "model-choice"))
     monkeypatch.setenv("OS3_BRIDGE_ROLES_FILE", str(tmp_path / "roles.json"))
     monkeypatch.setenv("OS3_BRIDGE_FALLBACK_FILE", str(tmp_path / "fallback.json"))
+    monkeypatch.setenv("NEXUS_MODEL_CONTROL_FILE", str(tmp_path / "model-control.json"))
     monkeypatch.setenv("OS3_BRIDGE_RABBIT_BACKUP", str(tmp_path / "rabbit-backup.json"))
     monkeypatch.setenv("OS3_UI_DIST", str(tmp_path / "no-ui-dist"))
     monkeypatch.delenv("NEXUS_UI_DIST", raising=False)
@@ -137,6 +138,7 @@ def isolate_env(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.setenv("OS3_BRIDGE_AGY_BIN", str(tmp_path / "missing-agy"))
     from nexus import setup_flow
     from nexus.backends.subscription import clear_probe_cache
+    from nexus.readiness_evidence import clear as clear_evidence
     from nexus.status import _model_cache
 
     monkeypatch.setattr(
@@ -145,6 +147,7 @@ def isolate_env(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
         lambda backend, key: setup_flow.VerifyResult(True, "key check stubbed"),
     )
     clear_probe_cache()
+    clear_evidence()
     _model_cache.clear()
     monkeypatch.delenv("OS3_BRIDGE_MAX_INFLIGHT", raising=False)
     monkeypatch.setattr(socket.socket, "connect", _refuse_connect)

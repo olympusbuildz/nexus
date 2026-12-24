@@ -19,7 +19,7 @@ The background service and the dashboard. Installed under the old os3-bridge nam
 | `./nexus rabbit plan\|setup\|restore\|verify` | Optional: change Rabbit OS3 settings for you. See [rabbit-setup.md](rabbit-setup.md) |
 | `./doctor.sh` or `./nexus doctor` | Live readiness check, prints PASS or FAIL |
 
-`./nexus test` skips the tool-call step on a subscription CLI backend, because those refuse tools. While Antigravity is the active backend and `NEXUS_ENABLE_ANTIGRAVITY=1` is not set, its backend, chat and tool-call steps are SKIP with that hint, not FAIL.
+`./nexus test` skips the tool-call step on a subscription CLI backend. While Antigravity is the active backend and `NEXUS_ENABLE_ANTIGRAVITY=1` is not set, its backend, chat and tool-call steps are SKIP with that hint, not FAIL.
 
 For a non-interactive setup, the line on stdin is the key. It is written to the key file and left out of the command's output:
 

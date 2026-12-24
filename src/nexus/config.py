@@ -487,6 +487,29 @@ def upstream_timeout() -> float:
     return max(1.0, timeout)
 
 
+def upstream_connect_timeout() -> float:
+    """Budget to open the connection to an upstream, so a dead route fails in seconds.
+
+    ``upstream_timeout()`` still bounds every read, where a model may think for minutes.
+    """
+    raw = (environ_get("NEXUS_UPSTREAM_CONNECT_TIMEOUT") or "").strip()
+    try:
+        timeout = float(raw) if raw else 10.0
+    except ValueError:
+        timeout = 10.0
+    return max(1.0, min(timeout, upstream_timeout()))
+
+
+def chatgpt_open_retries() -> int:
+    """Retries after a transient TLS or connection error opening a ChatGPT request."""
+    raw = (environ_get("NEXUS_CHATGPT_OPEN_RETRIES") or "").strip()
+    try:
+        retries = int(raw) if raw else 4
+    except ValueError:
+        retries = 4
+    return max(0, min(retries, 8))
+
+
 def openrouter_timeout() -> float:
     return upstream_timeout()
 

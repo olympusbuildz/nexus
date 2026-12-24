@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from nexus.app import create_app
+from nexus.backends import cli_exec
 from nexus.backends.cli_exec import CliResult, resolve_binary
 from nexus.backends.subscription import (
     ANTIGRAVITY_MODELS,
@@ -23,6 +24,8 @@ from nexus.backends.subscription import (
     _cli_model_list,
     _cli_model_slugs,
     _cli_resolved_model,
+    _grok_tool_json_schema,
+    _grok_tool_spec,
     build_turn,
     clear_probe_cache,
     feed_event,
@@ -74,6 +77,23 @@ if log:
         )
 args = sys.argv[1:]
 mode = os.environ.get("OS3_FAKE_CLI_MODE", "ok")
+structured_env = os.environ.get("OS3_FAKE_CLI_STRUCTURED", "")
+if "--json-schema" in args and mode == "ok":
+    so = (
+        json.loads(structured_env)
+        if structured_env
+        else {"content": "OS3_BRIDGE_OK", "tool_calls": []}
+    )
+    print(
+        json.dumps(
+            {
+                "text": json.dumps(so),
+                "structuredOutput": so,
+                "usage": {"input_tokens": 120, "output_tokens": 30},
+            }
+        )
+    )
+    raise SystemExit(0)
 if args[:1] == ["--version"]:
     print("grok 1.0.0")
     raise SystemExit(0)
@@ -579,6 +599,257 @@ def test_tools_are_refused_without_exec(
     assert _calls(log) == []
 
 
+def test_grok_structured_tool_call_required_with_enum_passes_tool_repair(
+    auth_header: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log = _install_named(tmp_path, monkeypatch, "OS3_BRIDGE_GROK_BIN")
+    monkeypatch.setenv("OS3_BRIDGE_BACKEND", "grok-build")
+    monkeypatch.setenv(
+        "OS3_FAKE_CLI_STRUCTURED",
+        json.dumps(
+            {
+                "content": None,
+                "tool_calls": [
+                    {
+                        "name": "route_turn",
+                        "arguments_json": json.dumps(
+                            {"mode": "worker", "reason": "needs calendar"}
+                        ),
+                    }
+                ],
+            }
+        ),
+    )
+    with TestClient(create_app()) as client:
+        chat = client.post(
+            "/v1/chat/completions",
+            headers=auth_header,
+            json={
+                "model": "grok-4.6",
+                "tool_choice": "required",
+                "messages": [
+                    {"role": "system", "content": "You are an OS3 router."},
+                    {"role": "user", "content": "Check my calendar"},
+                ],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "route_turn",
+                            "description": "Route turn",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "mode": {"type": "string", "enum": ["chat", "worker"]},
+                                    "reason": {"type": "string"},
+                                },
+                                "required": ["mode", "reason"],
+                            },
+                        },
+                    }
+                ],
+            },
+        )
+    assert chat.status_code == 200
+    body = chat.json()
+    assert body["choices"][0]["finish_reason"] == "tool_calls"
+    calls = body["choices"][0]["message"]["tool_calls"]
+    assert len(calls) == 1
+    assert calls[0]["function"]["name"] == "route_turn"
+    assert json.loads(calls[0]["function"]["arguments"]) == {
+        "mode": "worker",
+        "reason": "needs calendar",
+    }
+    cli_calls = [c for c in _calls(log) if "--json-schema" in c["argv"]]
+    assert len(cli_calls) == 1
+    argv = cli_calls[0]["argv"]
+    schema = json.loads(argv[argv.index("--json-schema") + 1])
+    assert schema["properties"]["tool_calls"]["minItems"] == 1
+    assert schema["properties"]["tool_calls"]["items"]["properties"]["name"]["enum"] == [
+        "route_turn"
+    ]
+    assert "route_turn" in cli_calls[0]["prompt_file"]
+    assert "You are an OS3 router." in cli_calls[0]["prompt_file"]
+
+
+def test_grok_structured_multiple_tool_calls_streaming_sse(
+    auth_header: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_named(tmp_path, monkeypatch, "OS3_BRIDGE_GROK_BIN")
+    monkeypatch.setenv("OS3_BRIDGE_BACKEND", "grok-build")
+    monkeypatch.setenv(
+        "OS3_FAKE_CLI_STRUCTURED",
+        json.dumps(
+            {
+                "content": None,
+                "tool_calls": [
+                    {
+                        "name": "notify_before_act",
+                        "arguments_json": json.dumps({"message": "Checking."}),
+                    },
+                    {"name": "create_task", "arguments_json": json.dumps({"title": "Check"})},
+                ],
+            }
+        ),
+    )
+    with TestClient(create_app()) as client:
+        resp = client.post(
+            "/v1/chat/completions",
+            headers=auth_header,
+            json={
+                "model": "grok-4.6",
+                "stream": True,
+                "messages": [{"role": "user", "content": "Do both"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "notify_before_act",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"message": {"type": "string"}},
+                                "required": ["message"],
+                            },
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "create_task",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"title": {"type": "string"}},
+                                "required": ["title"],
+                            },
+                        },
+                    },
+                ],
+            },
+        )
+    assert resp.status_code == 200
+    events = [
+        json.loads(line[6:])
+        for line in resp.text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    tool_deltas = [
+        tc for ev in events for tc in (ev["choices"][0]["delta"].get("tool_calls") or [])
+    ]
+    assert [tc["index"] for tc in tool_deltas] == [0, 1]
+    assert [tc["function"]["name"] for tc in tool_deltas] == ["notify_before_act", "create_task"]
+    assert events[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def test_grok_structured_auto_content_and_tool_history_preserved(
+    auth_header: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log = _install_named(tmp_path, monkeypatch, "OS3_BRIDGE_GROK_BIN")
+    monkeypatch.setenv("OS3_BRIDGE_BACKEND", "grok-build")
+    monkeypatch.setenv(
+        "OS3_FAKE_CLI_STRUCTURED",
+        json.dumps({"content": "You have 2 meetings tomorrow.", "tool_calls": []}),
+    )
+    with TestClient(create_app()) as client:
+        chat = client.post(
+            "/v1/chat/completions",
+            headers=auth_header,
+            json={
+                "model": "grok-4.6",
+                "tool_choice": "auto",
+                "messages": [
+                    {"role": "user", "content": "What is on my calendar?"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_cal_1",
+                                "type": "function",
+                                "function": {"name": "list_events", "arguments": "{}"},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_cal_1",
+                        "name": "list_events",
+                        "content": "2 meetings: 9am, 2pm",
+                    },
+                ],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "list_events",
+                            "parameters": {"type": "object", "properties": {}},
+                        },
+                    }
+                ],
+            },
+        )
+    assert chat.status_code == 200
+    body = chat.json()
+    assert body["choices"][0]["finish_reason"] == "stop"
+    assert body["choices"][0]["message"]["content"] == "You have 2 meetings tomorrow."
+    assert "tool_calls" not in body["choices"][0]["message"]
+    cli_calls = [c for c in _calls(log) if "--json-schema" in c["argv"]]
+    assert len(cli_calls) == 1
+    prompt_file = cli_calls[0]["prompt_file"]
+    assert "tool_call[id=call_cal_1]: list_events({})" in prompt_file
+    assert "2 meetings: 9am, 2pm" in prompt_file
+
+
+def test_grok_tool_choice_variants_and_none() -> None:
+    tools = [
+        {"type": "function", "function": {"name": "alpha", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "beta", "parameters": {"type": "object"}}},
+    ]
+    assert _grok_tool_spec({"tools": tools, "tool_choice": "none"}) is None
+    spec = _grok_tool_spec(
+        {"tools": tools, "tool_choice": {"type": "function", "function": {"name": "beta"}}}
+    )
+    assert spec is not None
+    parsed_tools, mode, forced = spec
+    assert mode == "function" and forced == "beta"
+    schema = json.loads(_grok_tool_json_schema(parsed_tools, mode, forced))
+    assert schema["properties"]["tool_calls"]["minItems"] == 1
+    assert schema["properties"]["tool_calls"]["items"]["properties"]["name"]["enum"] == ["beta"]
+
+
+def test_cli_exec_reads_line_over_64kb() -> None:
+    import asyncio
+    import sys
+
+    script = (
+        "import json, sys; "
+        'sys.stdout.write(json.dumps({"type": "text", "data": "x" * 100000}) + "\\n"); '
+        "sys.stdout.flush()"
+    )
+
+    async def run() -> list[str]:
+        proc = await cli_exec.start(
+            [sys.executable, "-c", script],
+            stdin="",
+            timeout=10.0,
+            env={},
+            cwd="/tmp",
+        )
+        try:
+            return [line async for line in proc.lines()]
+        finally:
+            await proc.kill()
+
+    lines = asyncio.run(run())
+    assert len(lines) == 1
+    assert len(lines[0]) > 100000
+
+
 def test_claude_alias_stays_on_the_api(
     auth_header: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
@@ -967,8 +1238,12 @@ def test_new_subscription_cli_chat(
     assert "data: [DONE]" in streamed.text
     assert messages.status_code == 200
     assert messages.json()["content"][0]["text"] == "OS3_BRIDGE_OK"
-    assert tools.status_code == 400
-    assert tools.json()["error"]["code"] == "tools_not_supported"
+    if canonical == "grok-build":
+        assert tools.status_code == 200
+        assert "tool_calls" not in tools.json()["choices"][0]["message"]
+    else:
+        assert tools.status_code == 400
+        assert tools.json()["error"]["code"] == "tools_not_supported"
     calls = _calls(log)
     assert calls[0]["argv"][:1] == [probe]
     chats = [call for call in calls if call["argv"][:1] != [probe]]
@@ -982,9 +1257,10 @@ def test_new_subscription_cli_chat(
         assert "Reply with exactly: ok" in chats[0]["stdin"]
         assert "gh-token-parent-should-not-leak" not in log.read_text(encoding="utf-8")
     elif canonical == "grok-build":
-        prompt_at = chats[0]["argv"].index("-p") + 1
-        assert "Reply with exactly: ok" in chats[0]["argv"][prompt_at]
-        assert "--prompt-file" not in chats[0]["argv"]
+        assert "NEXUS_MODEL_READINESS_OK" not in log.read_text(encoding="utf-8")
+        assert "--prompt-file" in chats[0]["argv"]
+        assert "-p" not in chats[0]["argv"]
+        assert "Reply with exactly: ok" in chats[0]["prompt_file"]
         assert chats[0]["argv"][chats[0]["argv"].index("--sandbox") + 1] == "read-only"
         assert chats[0]["argv"][chats[0]["argv"].index("--output-format") + 1] == "json"
         streamed_calls = [call for call in chats if "streaming-json" in call["argv"]]
@@ -1026,7 +1302,7 @@ def test_copilot_attaches_inline_screenshots(
     assert "[image]" in calls[0]["stdin"]
 
 
-@pytest.mark.parametrize("backend", ["grok-build", "antigravity"])
+@pytest.mark.parametrize("backend", ["antigravity"])
 def test_text_only_clis_refuse_images(
     auth_header: dict[str, str],
     tmp_path: Path,
@@ -1064,6 +1340,160 @@ def test_text_only_clis_refuse_images(
     assert inline.json()["error"]["code"] == "images_not_supported"
     assert remote.status_code == 400
     assert remote.json()["error"]["code"] == "images_not_supported"
+    assert _calls(log) == []
+
+
+def _grok_prompt_blocks(log: Path) -> list[dict]:
+    calls = [
+        c for c in _calls(log) if "--prompt-file" in c["argv"] and "--no-auto-update" in c["argv"]
+    ]
+    assert calls
+    return json.loads(calls[-1]["prompt_file"])
+
+
+def test_grok_sends_inline_image_as_acp_block_in_order(
+    auth_header: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log = _install_named(tmp_path, monkeypatch, "OS3_BRIDGE_GROK_BIN")
+    monkeypatch.setenv("OS3_BRIDGE_BACKEND", "grok-build")
+    with TestClient(create_app()) as client:
+        chat = client.post(
+            "/v1/chat/completions",
+            headers=auth_header,
+            json={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "what is on screen?"},
+                            {"type": "image_url", "image_url": {"url": DATA_PNG}},
+                            {"type": "text", "text": "answer briefly"},
+                        ],
+                    }
+                ]
+            },
+        )
+    assert chat.status_code == 200
+    image_calls = [
+        c for c in _calls(log) if "--prompt-file" in c["argv"] and "--no-auto-update" in c["argv"]
+    ]
+    argv = image_calls[-1]["argv"]
+    assert argv[argv.index("--prompt-file") + 1].endswith("/prompt.json")
+    blocks = _grok_prompt_blocks(log)
+    kinds = [b["type"] for b in blocks]
+    assert kinds == ["text", "image", "text"]
+    assert "what is on screen?" in blocks[0]["text"]
+    assert blocks[1] == {"type": "image", "data": PNG, "mimeType": "image/png"}
+    assert blocks[2]["text"] == "answer briefly"
+
+
+def test_grok_image_with_tools_keeps_json_schema_and_tool_history(
+    auth_header: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log = _install_named(tmp_path, monkeypatch, "OS3_BRIDGE_GROK_BIN")
+    monkeypatch.setenv("OS3_BRIDGE_BACKEND", "grok-build")
+    monkeypatch.setenv(
+        "OS3_FAKE_CLI_STRUCTURED",
+        json.dumps(
+            {
+                "content": None,
+                "tool_calls": [
+                    {"name": "route_turn", "arguments_json": json.dumps({"mode": "worker"})}
+                ],
+            }
+        ),
+    )
+    with TestClient(create_app()) as client:
+        chat = client.post(
+            "/v1/chat/completions",
+            headers=auth_header,
+            json={
+                "tool_choice": "required",
+                "messages": [
+                    {"role": "user", "content": "look"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_s1",
+                                "type": "function",
+                                "function": {"name": "screenshot", "arguments": "{}"},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_s1",
+                        "content": [
+                            {"type": "text", "text": "screen captured"},
+                            {"type": "image_url", "image_url": {"url": DATA_PNG}},
+                        ],
+                    },
+                    {"role": "user", "content": "what next?"},
+                ],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "route_turn",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "mode": {"type": "string", "enum": ["chat", "worker"]}
+                                },
+                                "required": ["mode"],
+                            },
+                        },
+                    }
+                ],
+            },
+        )
+    assert chat.status_code == 200
+    body = chat.json()
+    assert body["choices"][0]["finish_reason"] == "tool_calls"
+    assert body["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "route_turn"
+    calls = [c for c in _calls(log) if "--json-schema" in c["argv"]]
+    assert len(calls) == 1
+    blocks = json.loads(calls[0]["prompt_file"])
+    assert any(b == {"type": "image", "data": PNG, "mimeType": "image/png"} for b in blocks)
+    text = "\n".join(b["text"] for b in blocks if b["type"] == "text")
+    assert "tool_call[id=call_s1]: screenshot({})" in text
+    assert "screen captured" in text
+    assert "client_tools:" in text
+
+
+def test_grok_remote_image_url_is_still_rejected(
+    auth_header: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log = _install_named(tmp_path, monkeypatch, "OS3_BRIDGE_GROK_BIN")
+    monkeypatch.setenv("OS3_BRIDGE_BACKEND", "grok-build")
+    with TestClient(create_app()) as client:
+        remote = client.post(
+            "/v1/chat/completions",
+            headers=auth_header,
+            json={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": "https://example.test/shot.png"},
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+    assert remote.status_code == 400
+    assert remote.json()["error"]["code"] == "image_url_unsupported"
     assert _calls(log) == []
 
 
@@ -1435,3 +1865,175 @@ def test_v1_models_marks_catalog_rows_unverified(
     assert ids[0] == model_for("claude-code")
     assert set(ids) >= set(CLAUDE_CODE_MODELS)
     assert all(str(row.get("warning", "")).startswith("unverified:") for row in rows)
+
+
+def _sse_events(text: str) -> list[dict]:
+    return [
+        json.loads(line[6:])
+        for line in text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+
+
+def test_grok_response_format_json_schema_is_forwarded(
+    auth_header: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log = _install_named(tmp_path, monkeypatch, "OS3_BRIDGE_GROK_BIN")
+    monkeypatch.setenv("OS3_BRIDGE_BACKEND", "grok-build")
+    schema = {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+        "additionalProperties": False,
+    }
+    monkeypatch.setenv("OS3_FAKE_CLI_STRUCTURED", json.dumps({"city": "Paris"}))
+    with TestClient(create_app()) as client:
+        resp = client.post(
+            "/v1/chat/completions",
+            headers=auth_header,
+            json={
+                "model": "grok-4.6",
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "place", "schema": schema},
+                },
+                "messages": [{"role": "user", "content": "Paris"}],
+            },
+        )
+    assert resp.status_code == 200
+    assert json.loads(resp.json()["choices"][0]["message"]["content"]) == {"city": "Paris"}
+    calls = [c for c in _calls(log) if "--json-schema" in c["argv"]]
+    assert len(calls) == 1
+    argv = calls[0]["argv"]
+    assert json.loads(argv[argv.index("--json-schema") + 1]) == schema
+    # The tool-call system prompt is only for tool turns.
+    assert "client tool" not in argv[argv.index("--system-prompt-override") + 1]
+
+
+def test_grok_response_format_json_object_allows_properties(
+    auth_header: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log = _install_named(tmp_path, monkeypatch, "OS3_BRIDGE_GROK_BIN")
+    monkeypatch.setenv("OS3_BRIDGE_BACKEND", "grok-build")
+    monkeypatch.setenv("OS3_FAKE_CLI_STRUCTURED", json.dumps({"fruits": ["apple"]}))
+    with TestClient(create_app()) as client:
+        resp = client.post(
+            "/v1/chat/completions",
+            headers=auth_header,
+            json={
+                "model": "grok-4.6",
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "response_format": {"type": "json_object"},
+                "messages": [{"role": "user", "content": "List a fruit"}],
+            },
+        )
+    assert resp.status_code == 200
+    calls = [c for c in _calls(log) if "--json-schema" in c["argv"]]
+    argv = calls[0]["argv"]
+    sent = json.loads(argv[argv.index("--json-schema") + 1])
+    assert sent == {"type": "object", "additionalProperties": True}
+    events = _sse_events(resp.text)
+    text = "".join(ev["choices"][0]["delta"].get("content") or "" for ev in events if ev["choices"])
+    assert json.loads(text) == {"fruits": ["apple"]}
+    assert events[-1]["choices"] == []
+    assert events[-1]["usage"]["total_tokens"] == 150
+
+
+def test_grok_stream_include_usage_emits_usage_chunk(
+    auth_header: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_named(tmp_path, monkeypatch, "OS3_BRIDGE_GROK_BIN")
+    monkeypatch.setenv("OS3_BRIDGE_BACKEND", "grok-build")
+    with TestClient(create_app()) as client:
+        with_usage = client.post(
+            "/v1/chat/completions",
+            headers=auth_header,
+            json={
+                "model": "grok-4.6",
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        without = client.post(
+            "/v1/chat/completions",
+            headers=auth_header,
+            json={
+                "model": "grok-4.6",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+    events = _sse_events(with_usage.text)
+    assert events[-1]["choices"] == []
+    assert events[-1]["usage"] == {
+        "prompt_tokens": 5,
+        "completion_tokens": 2,
+        "total_tokens": 7,
+    }
+    assert all(ev["choices"] for ev in _sse_events(without.text))
+
+
+def test_grok_stop_sequence_cuts_reply(
+    auth_header: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_named(tmp_path, monkeypatch, "OS3_BRIDGE_GROK_BIN")
+    monkeypatch.setenv("OS3_BRIDGE_BACKEND", "grok-build")
+    with TestClient(create_app()) as client:
+        plain = client.post(
+            "/v1/chat/completions",
+            headers=auth_header,
+            json={
+                "model": "grok-4.6",
+                "stop": ["BRIDGE"],
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        streamed = client.post(
+            "/v1/chat/completions",
+            headers=auth_header,
+            json={
+                "model": "grok-4.6",
+                "stream": True,
+                "stop": "_OK",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+    assert plain.json()["choices"][0]["message"]["content"] == "OS3_"
+    events = _sse_events(streamed.text)
+    text = "".join(ev["choices"][0]["delta"].get("content") or "" for ev in events)
+    assert text == "OS3_BRIDGE"
+
+
+def test_grok_reasoning_effort_is_forwarded_when_supported(
+    auth_header: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log = _install_named(tmp_path, monkeypatch, "OS3_BRIDGE_GROK_BIN")
+    monkeypatch.setenv("OS3_BRIDGE_BACKEND", "grok-build")
+    with TestClient(create_app()) as client:
+        for effort in ("low", "banana"):
+            resp = client.post(
+                "/v1/chat/completions",
+                headers=auth_header,
+                json={
+                    "model": "grok-4.6",
+                    "reasoning_effort": effort,
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+            assert resp.status_code == 200
+    chats = [c["argv"] for c in _calls(log) if "--prompt-file" in c["argv"]]
+    assert "--reasoning-effort" in chats[0]
+    assert chats[0][chats[0].index("--reasoning-effort") + 1] == "low"
+    assert "--reasoning-effort" not in chats[1]

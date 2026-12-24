@@ -145,6 +145,7 @@ class PulseEntry:
     backend: str | None = None
     error_code: str | None = None
     hint: str | None = None
+    trace: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         body: dict[str, Any] = {
@@ -159,6 +160,7 @@ class PulseEntry:
             "backend": self.backend,
             "error_code": self.error_code,
             "hint": self.hint,
+            "trace": self.trace,
         }
         return body
 
@@ -216,6 +218,7 @@ class PulseLog:
         backend: object = None,
         error_code: object = None,
         hint: object = None,
+        trace: dict[str, Any] | None = None,
     ) -> None:
         code = status if isinstance(status, int) else 500
         prompt = _token_count(prompt_tokens)
@@ -233,6 +236,7 @@ class PulseLog:
             backend=backend if isinstance(backend, str) and backend else None,
             error_code=error_code if isinstance(error_code, str) else None,
             hint=hint if isinstance(hint, str) else None,
+            trace=trace,
         )
         counted: str | None = None
         with self._lock:
@@ -265,6 +269,15 @@ class PulseLog:
                 store().record_call(counted, tokens)
             except Exception:
                 logger.debug("usage count failed")
+        if counted is not None:
+            # A served or refused request is the cheapest readiness evidence there is,
+            # so /health can report a backend without asking the provider again.
+            try:
+                from nexus.readiness_evidence import record_traffic
+
+                record_traffic(counted, code)
+            except Exception:
+                logger.debug("readiness evidence failed")
 
     def note_model_remapped(self) -> None:
         """Count one request served on the active model instead of the id it named."""
@@ -350,6 +363,10 @@ class PulseMiddleware:
         if scope.get("type") != "http" or not _is_v1(scope.get("path")):
             await self.app(scope, receive, send)
             return
+        from nexus import request_trace
+
+        trace_token = request_trace.begin()
+        trace = request_trace.current()
         model_token = _model.set(None)
         prompt_token = _prompt_tokens.set(None)
         completion_token = _completion_tokens.set(None)
@@ -365,6 +382,10 @@ class PulseMiddleware:
         async def send_wrapper(message: MutableMapping[str, Any]) -> None:
             nonlocal status
             if message.get("type") == "http.response.start":
+                if trace is not None:
+                    headers = list(message.get("headers", []))
+                    headers.append((b"x-nexus-request-id", trace.request_id.encode("ascii")))
+                    message["headers"] = headers
                 code = message.get("status", 500)
                 if isinstance(code, int):
                     status = code
@@ -387,10 +408,12 @@ class PulseMiddleware:
                     backend=_backend.get(),
                     error_code=_error_code.get(),
                     hint=_error_hint.get(),
+                    trace=trace.snapshot() if trace is not None else None,
                 )
             except Exception as exc:
                 logger.error("pulse record failed: %s", type(exc).__name__)
             finally:
+                request_trace.end(trace_token)
                 _model.reset(model_token)
                 _prompt_tokens.reset(prompt_token)
                 _completion_tokens.reset(completion_token)

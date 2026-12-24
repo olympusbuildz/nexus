@@ -517,7 +517,7 @@ def test_pulse_caps_recent_v1_requests_without_secrets(
     }
     for entry in body["entries"]:
         assert required <= set(entry)
-        assert set(entry) <= required | {"backend", "error_code", "hint"}
+        assert set(entry) <= required | {"backend", "error_code", "hint", "trace"}
         assert isinstance(entry["status"], int)
         assert isinstance(entry["latency_ms"], int)
         assert entry["latency_ms"] >= 0

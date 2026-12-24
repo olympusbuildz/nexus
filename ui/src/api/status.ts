@@ -22,6 +22,8 @@ export const STATE_LABELS: Record<BackendState, string> = {
   cli_missing: 'CLI missing',
   not_logged_in: 'Not logged in',
   out_of_quota: 'Out of quota',
+  unverified: 'Unverified',
+  unusable: 'Unusable',
 };
 
 export function backendLabel(id: string): string {
@@ -75,6 +77,8 @@ const CONTRACT_STATES: Record<string, BackendState | undefined> = {
   cli_missing: 'cli_missing',
   not_logged_in: 'not_logged_in',
   out_of_quota: 'out_of_quota',
+  unverified: 'unverified',
+  unusable: 'unusable',
 };
 
 function readyHint(label: string, row: BackendRow, active: boolean): string {

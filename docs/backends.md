@@ -4,7 +4,7 @@ A backend is where Nexus sends each request: an API key, the `chatgpt` plan logi
 
 ## Which backends work with Rabbit OS3
 
-OS3 sends tool definitions (`tools`) on its main chat, worker and computer-use requests. Every plan CLI backend refuses a request that carries tools with HTTP 400 `tools_not_supported`, so OS3 cannot use them. API-key backends and `chatgpt` accept tools. The summary table is in the [README](../README.md#provider-risk-and-backend-choice).
+OS3 sends tool definitions (`tools`) on its main chat, worker and computer-use requests. `grok-build` returns those client tool calls as OpenAI `tool_calls` (via `grok --json-schema`). The other plan CLI backends refuse a request that carries tools with HTTP 400 `tools_not_supported`, so OS3 cannot use them. API-key backends and `chatgpt` accept tools. The summary table is in the [README](../README.md#provider-risk-and-backend-choice).
 
 The claim that OS3 sends tools rests on the request shapes in `tests/fixtures/os3/`. They are reconstructed from public OS3 tooling and are not a capture from a real OS3 build. Background requests (memory, facts) can arrive without tools; see [CONNECT.md](../CONNECT.md#per-role-models).
 
@@ -186,7 +186,7 @@ The provider-credential line proves the configured key, not just its file: a pla
 
 ## Limits
 
-- A subscription backend returns 503 when its CLI is missing or logged out, and 400 for client tool calls. Inline screenshots are accepted only on `codex`, `claude-code` and `copilot`. `grok-build` and `antigravity` return 400 `images_not_supported`. Remote image URLs are not fetched. `max_tokens` is not enforced on those CLIs. The full table is in [CONNECT.md](../CONNECT.md#cipher-tools-and-screenshots).
+- A subscription backend returns 503 when its CLI is missing or logged out, and, except for `grok-build`, 400 for client tool calls. `grok-build` returns client tool calls as OpenAI `tool_calls`. Inline screenshots are accepted on `codex`, `claude-code`, `copilot` and `grok-build`. `antigravity` returns 400 `images_not_supported`. Remote image URLs are not fetched. `max_tokens` is not enforced on those CLIs. The full table is in [CONNECT.md](../CONNECT.md#cipher-tools-and-screenshots).
 - `/v1/messages` on the non-Anthropic backends translates text, images and parallel tool use, and drops Anthropic prompt-cache controls and extended thinking. With `NEXUS_BACKEND=anthropic` the JSON is forwarded, including thinking and cache controls.
 - Subscription streaming is OpenAI SSE built from CLI events. The HTTP status is an error only when the CLI fails before the first token.
 - No per-client quotas or billing. `NEXUS_MAX_INFLIGHT` (default 8, at most 64) caps concurrent upstream chat calls. Retries are limited to the optional fallback chain, one re-ask after an invalid tool call, and the one `chatgpt` retry described above.

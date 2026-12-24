@@ -40,7 +40,7 @@ Port 11435 taken, or a second copy wanted? Set `NEXUS_PORT` (for example `export
 
 ## Other things to know
 
-- **Rabbit OS3 needs tool calls.** Only API-key backends and the `chatgpt` backend accept them. The plan CLIs refuse them, so they do not work with OS3. See [the table](#provider-risk-and-backend-choice).
+- **Rabbit OS3 needs tool calls.** API-key backends, the `chatgpt` backend and `grok-build` accept them. The other plan CLIs refuse them, so they do not work with OS3. See [the table](#provider-risk-and-backend-choice).
 - **An exported provider key beats the key file, silently.** If `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `XAI_API_KEY` or `NOUS_API_KEY` is set in the shell that starts `./nexus run`, Nexus uses it instead of the key `./nexus setup` saved, and nothing says so. A wrong exported key then shows up as `401` even though setup accepted a good one. Check `curl -s http://127.0.0.1:11435/health | jq '.backends.openrouter.key_source'` (use your backend's name): `"env"` means the variable is in use, `"file"` means the key file. Run `unset OPENROUTER_API_KEY` (or the matching name) to go back to the file. The packaged service (`./nexus start`) does not inherit your shell, so it reads the key file only.
 - **Rabbit stores your settings.** OS3 saves the connection you give it, including the Nexus key, on Rabbit's servers.
 - **Network.** Nexus has no analytics and never updates itself. It contacts the provider you configure. With the `chatgpt` backend it also contacts `chatgpt.com` and `auth.openai.com`. It contacts Rabbit's site only while you run `./nexus rabbit`.
@@ -78,7 +78,7 @@ Nothing in this repository tests the free default model against OS3, so whether 
 | `codex` | No | Moderate | Counts against your plan limits |
 | `claude-code` | No | Moderate. We have not confirmed that serving other apps through Claude Code is permitted | Counts against your plan limits |
 | `copilot` | No | Higher | Counts against your plan limits |
-| `grok-build` | No | Not assessed; read xAI's terms | Counts against your plan limits |
+| `grok-build` | Yes | Not assessed; read xAI's terms | Counts against your plan limits |
 | `antigravity` | No | Higher. Off unless you opt in | Counts against your plan limits |
 | `nous` (advanced) | Yes | Standard API terms | Billed by Nous. Needs a Hermes Agent sign-in |
 

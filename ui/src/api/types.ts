@@ -1,5 +1,12 @@
 
-export type BackendState = 'ready' | 'not_set_up' | 'cli_missing' | 'not_logged_in' | 'out_of_quota';
+export type BackendState =
+  | 'ready'
+  | 'not_set_up'
+  | 'cli_missing'
+  | 'not_logged_in'
+  | 'out_of_quota'
+  | 'unverified'
+  | 'unusable';
 
 export type BackendKind = 'cli' | 'api';
 

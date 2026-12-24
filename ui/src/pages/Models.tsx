@@ -1,3 +1,5 @@
+import RabbitModelControl from '../components/RabbitModelControl';
+import RequestTrace from '../components/RequestTrace';
 import { backendLabel, nothingSetUp, failoverNote } from '../api/status';
 import ConnectCard from '../components/ConnectCard';
 import { BackendTag, ErrorRow } from '../components/ui';
@@ -10,6 +12,10 @@ const SOURCE: Record<string, string> = {
 };
 
 export default function Models() {
+  return <div className="space-y-4"><RabbitModelControl /><RequestTrace /><ModelListing /></div>;
+}
+
+function ModelListing() {
   const { status, statusError, models, selected, select, navigate, loading } = useApp();
 
   if (loading && !status) return <div className="card animate-pulse h-40" aria-busy="true" />;

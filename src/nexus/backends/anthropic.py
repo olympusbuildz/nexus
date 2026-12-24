@@ -163,6 +163,9 @@ class AnthropicBackend:
     async def open_chat(self, payload: dict[str, Any], *, stream: bool) -> ChatUpstream:
         body = openai_chat_to_anthropic(payload)
         body["stream"] = stream
+        from nexus.request_trace import note_sent, observe
+
+        note_sent(body.get("model"))
         url = f"{self._base_url()}/v1/messages"
         try:
             if stream:
@@ -171,16 +174,19 @@ class AnthropicBackend:
                 upstream = await self._http.complete(url, body)
         except GatewayError as exc:
             raise _name_model(exc, self._http, str(body["model"])) from None
-        return _as_openai_chat(upstream, fallback_model=str(body["model"]))
+        return _as_openai_chat(observe(upstream), fallback_model=str(body["model"]))
 
     async def open_messages(self, payload: dict[str, Any], *, stream: bool) -> ChatUpstream:
         """Native Messages. The body is forwarded; this is not the chat translator."""
         body = dict(payload)
         body["stream"] = stream
         url = f"{self._base_url()}/v1/messages"
+        from nexus.request_trace import note_sent, observe
+
+        note_sent(body.get("model"))
         if stream:
-            return await self._http.open_stream(url, body)
-        return await self._http.complete(url, body)
+            return observe(await self._http.open_stream(url, body))
+        return observe(await self._http.complete(url, body))
 
 
 def _as_openai_chat(upstream: ChatUpstream, *, fallback_model: str) -> ChatUpstream:
